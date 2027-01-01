@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -15,6 +16,9 @@ type cliOpts struct {
 	modelDir  string
 	modelPath string
 	gpu       string
+	listen    string
+	maxCtx    int
+	pprofAddr string
 	recordEnv bool
 	version   bool
 	help      bool
@@ -24,6 +28,7 @@ func printUsage() {
 	fmt.Fprintf(os.Stderr, `使い方: sokuyaku [サブコマンド] [オプション]
 
 サブコマンド:
+  serve                    raw POST /v1/completions 対応の HTTP サーバを常駐起動する（sakutto 互換）
   doctor                   Vulkan デバイス・Compute POST・モデル検出を確認する
 
 オプション:
@@ -31,6 +36,9 @@ func printUsage() {
   --model-dir PATH         GGUF モデルのあるディレクトリ（既定: SOKUYAKU_MODEL_DIR または HF キャッシュ自動探索）
   --model-path PATH        GGUF モデルファイルを直接指定する
   --gpu SPEC               使用する Vulkan GPU（デバイス番号または名称の部分一致。既定: SOKUYAKU_GPU または自動選択）
+  --listen ADDR            serve の待受アドレス（既定: 127.0.0.1:8080）
+  --ctx N                  最大コンテキスト長（既定: 16384）
+  --pprof-addr ADDR        serve 時に net/http/pprof を待ち受けるアドレス（任意）
   --record-env             doctor 実行時に環境指紋を verifylogs/last_verified_env.json へ記録する
   --version                バージョン情報を表示して終了する
   -h, --help               このヘルプを表示して終了する
@@ -48,6 +56,19 @@ func applyFlag(opts *cliOpts, name string, getVal func() (string, error)) error 
 		opts.modelPath, err = getVal()
 	case "--gpu":
 		opts.gpu, err = getVal()
+	case "--listen":
+		opts.listen, err = getVal()
+	case "--ctx":
+		var raw string
+		if raw, err = getVal(); err == nil {
+			var n int
+			if n, err = strconv.Atoi(raw); err != nil || n <= 0 {
+				return fmt.Errorf("不正な --ctx 値: %s", raw)
+			}
+			opts.maxCtx = n
+		}
+	case "--pprof-addr":
+		opts.pprofAddr, err = getVal()
 	case "--record-env":
 		opts.recordEnv = true
 	case "--version":
@@ -61,11 +82,11 @@ func applyFlag(opts *cliOpts, name string, getVal func() (string, error)) error 
 }
 
 func parseArgs(args []string) (cliOpts, error) {
-	opts := cliOpts{model: "0.8b"}
+	opts := cliOpts{model: "0.8b", listen: "127.0.0.1:8080", maxCtx: 16384}
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if !strings.HasPrefix(arg, "-") || arg == "-" {
-			if opts.subcmd == "" && arg == "doctor" {
+			if opts.subcmd == "" && (arg == "doctor" || arg == "serve") {
 				opts.subcmd = arg
 				continue
 			}
@@ -104,11 +125,15 @@ func run(args []string) int {
 		fmt.Printf("sokuyaku %s\n", version)
 		return 0
 	}
-	if opts.subcmd == "doctor" {
+	switch opts.subcmd {
+	case "doctor":
 		return runDoctor(opts)
+	case "serve":
+		return runServe(opts)
+	default:
+		printUsage()
+		return 0
 	}
-	printUsage()
-	return 0
 }
 
 func main() {

@@ -10,6 +10,8 @@ import (
 func TestResolvePrecedenceAndHFCache(t *testing.T) {
 	tmp := t.TempDir()
 	hfHub := filepath.Join(tmp, "hf", "hub")
+	t.Setenv("HOME", tmp)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(tmp, "cache"))
 	t.Setenv("HF_HOME", filepath.Join(tmp, "hf"))
 	t.Setenv("SOKUYAKU_MODEL_DIR", "")
 

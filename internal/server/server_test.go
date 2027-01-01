@@ -1,0 +1,240 @@
+package server
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/sasasin/sokuyaku/internal/benchdata"
+	"github.com/sasasin/sokuyaku/internal/engine"
+	"github.com/sasasin/sokuyaku/internal/gguf"
+	"github.com/sasasin/sokuyaku/internal/modelpath"
+	"github.com/sasasin/sokuyaku/internal/pfml3"
+	"github.com/sasasin/sokuyaku/internal/tokenizer"
+)
+
+type mockBackend struct {
+	tok     *tokenizer.Tokenizer
+	outputs []int32
+	finish  string
+}
+
+func (m *mockBackend) ModelIDs() []string              { return []string{"plamo-3-translate"} }
+func (m *mockBackend) MaxContext() int                 { return 4096 }
+func (m *mockBackend) Tokenizer() *tokenizer.Tokenizer { return m.tok }
+func (m *mockBackend) Generate(ctx context.Context, req engine.GenerateRequest) (*engine.GenerateResult, error) {
+	res := &engine.GenerateResult{FinishReason: m.finish}
+	for _, id := range m.outputs {
+		if ctx.Err() != nil {
+			res.FinishReason = "cancelled"
+			return res, ctx.Err()
+		}
+		res.Tokens = append(res.Tokens, id)
+		if req.OnToken != nil && !req.OnToken(id) {
+			res.FinishReason = "stop"
+			break
+		}
+	}
+	return res, nil
+}
+
+func newMockTokenizer(t *testing.T) *tokenizer.Tokenizer {
+	t.Helper()
+	tokens := make([]string, 0, 270)
+	scores := make([]float32, 0, 270)
+	ttypes := make([]int32, 0, 270)
+	add := func(tok string, sc float32, tt int32) {
+		tokens = append(tokens, tok)
+		scores = append(scores, sc)
+		ttypes = append(ttypes, tt)
+	}
+	add("<|plamo:unk|>", 0, 2)
+	add("<|plamo:bos|>", 0, 3)
+	add("<|plamo:eos|>", 0, 3)
+	add("<|plamo:tag|>", 0, 3)
+	for b := range 256 {
+		add(fmt.Sprintf("<0x%02X>", b), 0, 6)
+	}
+	add("こんにちは", -1.0, 1)
+	cfg := gguf.PLaMo3Config{BOSTokenID: 1, EOSTokenID: 2, EOTTokenID: 3, AddBOS: true}
+	tok, err := tokenizer.Build(tokens, scores, ttypes, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tok
+}
+
+func TestCORSAndModelsAndStopFilter(t *testing.T) {
+	tok := newMockTokenizer(t)
+	outIDs := tok.Encode("こんにちは", false)
+	srv := New(&mockBackend{tok: tok, outputs: outIDs, finish: "stop"})
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	// Preflight CORS
+	optReq, _ := http.NewRequestWithContext(context.Background(), http.MethodOptions, ts.URL+"/v1/completions", nil)
+	optResp, err := http.DefaultClient.Do(optReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = optResp.Body.Close()
+	if optResp.StatusCode != http.StatusNoContent || optResp.Header.Get("Access-Control-Allow-Origin") != "*" {
+		t.Fatalf("unexpected OPTIONS response: status=%d cors=%q", optResp.StatusCode, optResp.Header.Get("Access-Control-Allow-Origin"))
+	}
+
+	// GET /v1/models
+	mReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, ts.URL+"/v1/models", nil)
+	mResp, err := http.DefaultClient.Do(mReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mResp.Body.Close() }()
+	if mResp.StatusCode != http.StatusOK {
+		t.Fatalf("/v1/models status = %d", mResp.StatusCode)
+	}
+
+	// SSE /v1/completions
+	body, _ := json.Marshal(map[string]any{
+		"model":       "plamo-3-translate",
+		"prompt":      "<|plamo:tag|>dataset<|plamo:msg|>translation<|plamo:tag|>input<|plamo:msg|>Hi.<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>ja<|plamo:msg|>",
+		"max_tokens":  32,
+		"temperature": 0,
+		"stop":        pfml3.StopTokens,
+		"stream":      true,
+	})
+	cReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, ts.URL+"/v1/completions", bytes.NewReader(body))
+	cReq.Header.Set("Content-Type", "application/json")
+	cResp, err := http.DefaultClient.Do(cReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cResp.Body.Close() }()
+	if !strings.HasPrefix(cResp.Header.Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("content-type = %q", cResp.Header.Get("Content-Type"))
+	}
+
+	var gotText strings.Builder
+	var finishReason string
+	sawDone := false
+	sc := bufio.NewScanner(cResp.Body)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if data == "[DONE]" {
+			sawDone = true
+			break
+		}
+		var obj struct {
+			Choices []struct {
+				Text         string `json:"text"`
+				FinishReason string `json:"finish_reason"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal([]byte(data), &obj); err != nil {
+			t.Fatalf("bad SSE JSON: %v", err)
+		}
+		gotText.WriteString(obj.Choices[0].Text)
+		if obj.Choices[0].FinishReason != "" {
+			finishReason = obj.Choices[0].FinishReason
+		}
+	}
+	if !sawDone || finishReason != "stop" || gotText.String() != "こんにちは" {
+		t.Fatalf("SSE result mismatch: text=%q finish=%q done=%v", gotText.String(), finishReason, sawDone)
+	}
+
+	// Stop filter partial-match holdback
+	f := newStopFilter(pfml3.StopTokens)
+	e1, h1 := f.push("ok<|plamo:")
+	e2, h2 := f.push("tag|>trailing")
+	if h1 || !h2 || e1+e2 != "ok" {
+		t.Fatalf("stopFilter mismatch: e1=%q h1=%v e2=%q h2=%v", e1, h1, e2, h2)
+	}
+}
+
+func TestSakuttoProtocolE2EWithVulkan08B(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real GPU sakutto E2E test in -short mode")
+	}
+	modelPath, err := modelpath.Resolve(modelpath.Options{Size: "0.8b"})
+	if err != nil {
+		t.Skipf("0.8b model not cached: %v", err)
+	}
+	eng, err := engine.LoadModel(engine.Options{ModelPath: modelPath, MaxContext: 2048})
+	if err != nil {
+		t.Fatalf("LoadModel: %v", err)
+	}
+	defer eng.Close()
+
+	srv := New(NewEngineBackend(eng, "0.8b"))
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	raw, err := os.ReadFile(filepath.Join("..", "benchdata", "golden_0.8b.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var g benchdata.GoldenFile
+	if err := json.Unmarshal(raw, &g); err != nil {
+		t.Fatal(err)
+	}
+	// Run probe + en_ja_short via raw POST /v1/completions (stream=true)
+	for _, idx := range []int{0, 1} {
+		e := g.Entries[idx]
+		payload, _ := json.Marshal(map[string]any{
+			"model":       "plamo-3-translate",
+			"prompt":      e.Prompt,
+			"max_tokens":  64,
+			"temperature": 0,
+			"stop":        pfml3.StopTokens,
+			"stream":      true,
+		})
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, ts.URL+"/v1/completions", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out strings.Builder
+		finish := ""
+		sc := bufio.NewScanner(resp.Body)
+		for sc.Scan() {
+			line := strings.TrimSpace(sc.Text())
+			if !strings.HasPrefix(line, "data:") {
+				continue
+			}
+			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			if data == "[DONE]" {
+				break
+			}
+			var obj struct {
+				Choices []struct {
+					Text         string `json:"text"`
+					FinishReason string `json:"finish_reason"`
+				} `json:"choices"`
+			}
+			if err := json.Unmarshal([]byte(data), &obj); err != nil {
+				_ = resp.Body.Close()
+				t.Fatalf("bad SSE JSON: %v", err)
+			}
+			out.WriteString(obj.Choices[0].Text)
+			if obj.Choices[0].FinishReason != "" {
+				finish = obj.Choices[0].FinishReason
+			}
+		}
+		_ = resp.Body.Close()
+		if finish != "stop" || out.String() != e.OutputText {
+			t.Errorf("[%s] got=%q finish=%q, want=%q stop", e.ID, out.String(), finish, e.OutputText)
+		}
+	}
+}
