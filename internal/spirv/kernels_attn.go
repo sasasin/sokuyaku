@@ -1,6 +1,6 @@
 package spirv
 
-// QKNormRoPEKVPC is the push-constant layout for BuildQKNormRoPEKV (64 bytes).
+// QKNormRoPEKVPC is the push-constant layout for BuildQKNormRoPEKV (80 bytes).
 type QKNormRoPEKVPC struct {
 	AddrQKV    uint64
 	AddrQNorm  uint64
@@ -9,25 +9,26 @@ type QKNormRoPEKVPC struct {
 	AddrSin    uint64
 	AddrKCache uint64
 	AddrVCache uint64
+	AddrMeta   uint64
 	NHead      uint32
 	NHeadKV    uint32
-	Pos        uint32
-	KVSlot     uint32
+	KVCap      uint32
 	Eps        float32
 }
 
-// AttentionGQAPC is the push-constant layout for BuildAttentionGQA (48 bytes).
+// AttentionGQAPC is the push-constant layout for BuildAttentionGQA (64 bytes).
 type AttentionGQAPC struct {
 	AddrQKV    uint64
 	AddrKCache uint64
 	AddrVCache uint64
 	AddrOut    uint64
+	AddrMeta   uint64
 	NHead      uint32
 	NHeadKV    uint32
-	Pos        uint32
 	KVCap      uint32
-	TStart     uint32
+	KVWindow   uint32
 	AttnScale  float32
+	Pad0       uint32
 }
 
 type qkNormArgs struct {
@@ -93,14 +94,14 @@ func emitStoreVCacheF16(kb *KernelBuilder, qkvF32, vCacheU32, vSrc, dstU32, lane
 }
 
 // BuildQKNormRoPEKV applies per-head RMSNorm (head_dim=128) and NeoX RoPE to Q and K,
-// writing rotated FP32 Q in-place and storing FP16 K/V into the layer KV ring cache at KVSlot.
+// reading pos from meta[1], writing rotated FP32 Q in-place and storing FP16 K/V at pos % KVCap.
 // Dispatch: gx = NHead + NHeadKV, gy = 1, gz = 1, local_size_x = 32.
 func BuildQKNormRoPEKV() []uint32 {
 	types := []uint32{
-		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
-		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeF32,
+		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
+		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeF32,
 	}
-	offsets := []uint32{0, 8, 16, 24, 32, 40, 48, 56, 60, 64, 68, 72}
+	offsets := []uint32{0, 8, 16, 24, 32, 40, 48, 56, 64, 68, 72, 76}
 	kb := NewKernelBuilder(32, types, offsets, true)
 	kb.BeginMain(32)
 
@@ -111,11 +112,13 @@ func BuildQKNormRoPEKV() []uint32 {
 	sinBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(4, kb.TU64))
 	kCacheU32 := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(5, kb.TU64))
 	vCacheU32 := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(6, kb.TU64))
-	nHead := kb.LoadPC(7, kb.TU32)
-	nHeadKV := kb.LoadPC(8, kb.TU32)
-	pos := kb.LoadPC(9, kb.TU32)
-	kvSlot := kb.LoadPC(10, kb.TU32)
+	meta := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(7, kb.TU64))
+	nHead := kb.LoadPC(8, kb.TU32)
+	nHeadKV := kb.LoadPC(9, kb.TU32)
+	kvCap := kb.LoadPC(10, kb.TU32)
 	eps := kb.LoadPC(11, kb.TF32)
+	pos := kb.LoadU32(meta, kb.C1)
+	kvSlot := kb.UMod(pos, kvCap)
 
 	c64 := kb.M.ConstantU32(kb.TU32, 64)
 	c128 := kb.M.ConstantU32(kb.TU32, 128)
@@ -146,15 +149,15 @@ func BuildQKNormRoPEKV() []uint32 {
 	return kb.EndMain()
 }
 
-// BuildAttentionGQA computes single-query GQA online-softmax attention (head_dim=128) over [TStart..Pos]
-// using 8 Wave32 subgroups (Flash-Decoding) reading FP16 KV cache.
+// BuildAttentionGQA computes single-query GQA online-softmax attention (head_dim=128)
+// reading pos from meta[1] and using 8 Wave32 subgroups (Flash-Decoding) over FP16 KV cache.
 // Dispatch: gx = NHead, gy = 1, gz = 1, local_size_x = 256.
 func BuildAttentionGQA() []uint32 {
 	types := []uint32{
-		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
-		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeF32,
+		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
+		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeF32, PCTypeU32,
 	}
-	offsets := []uint32{0, 8, 16, 24, 32, 36, 40, 44, 48, 52}
+	offsets := []uint32{0, 8, 16, 24, 32, 40, 44, 48, 52, 56, 60}
 	kb := NewKernelBuilder(256, types, offsets, true)
 	smM, pM := kb.DeclareWorkgroupF32(8)
 	smL, pL := kb.DeclareWorkgroupF32(8)
@@ -165,12 +168,16 @@ func BuildAttentionGQA() []uint32 {
 	kCacheU32 := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(1, kb.TU64))
 	vCacheU32 := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(2, kb.TU64))
 	outBuf := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(3, kb.TU64))
-	nHead := kb.LoadPC(4, kb.TU32)
-	nHeadKV := kb.LoadPC(5, kb.TU32)
-	pos := kb.LoadPC(6, kb.TU32)
+	meta := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(4, kb.TU64))
+	nHead := kb.LoadPC(5, kb.TU32)
+	nHeadKV := kb.LoadPC(6, kb.TU32)
 	kvCap := kb.LoadPC(7, kb.TU32)
-	tStart := kb.LoadPC(8, kb.TU32)
+	kvWindow := kb.LoadPC(8, kb.TU32)
 	attnScale := kb.LoadPC(9, kb.TF32)
+	pos := kb.LoadU32(meta, kb.C1)
+	tEnd := kb.IAdd(pos, kb.C1)
+	useWin := kb.BinOp(OpLogicalAnd, kb.TBool, kb.UGt(kvWindow, kb.C0), kb.UGt(tEnd, kvWindow))
+	tStart := kb.Select(kb.TU32, useWin, kb.ISub(tEnd, kvWindow), kb.C0)
 
 	emitAttentionGQAFast(kb, attnSMEM{smM, pM, smL, pL, smO, pO}, attnCtx{
 		qkv: qkv, kCache: kCacheU32, vCache: vCacheU32, outBuf: outBuf,

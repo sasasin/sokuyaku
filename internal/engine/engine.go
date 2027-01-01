@@ -62,6 +62,7 @@ type Engine struct {
 	pipes       *Pipelines
 	pool        *vk.CommandPool
 	cb          *vk.CommandBuffer
+	decodeCB    *vk.CommandBuffer
 	weights     *vk.Buffer
 	kvBuf       *vk.Buffer
 	scratch     scratchBuffers
@@ -269,6 +270,17 @@ func LoadModel(opts Options) (*Engine, error) {
 	if opts.EnablePrefixCache {
 		e.prefixCache, err = newPrefixCache(e.ctx, e.Config)
 		if err != nil {
+			e.Close()
+			return nil, err
+		}
+	}
+	if e.gpuProf == nil {
+		e.decodeCB, err = e.ctx.AllocCommandBuffer(e.pool)
+		if err != nil {
+			e.Close()
+			return nil, err
+		}
+		if err := e.prerecordDecodeCB(); err != nil {
 			e.Close()
 			return nil, err
 		}
