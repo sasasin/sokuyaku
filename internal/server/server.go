@@ -24,6 +24,19 @@ type Backend interface {
 	Generate(ctx context.Context, req engine.GenerateRequest) (*engine.GenerateResult, error)
 }
 
+// ModelIDsForSize returns the static OpenAI-compatible model IDs for a model size.
+func ModelIDsForSize(modelSize string) []string {
+	ids := []string{"plamo-3-translate"}
+	if s := strings.TrimSpace(modelSize); s != "" {
+		ids = append(ids, "plamo-3-translate-"+s)
+	}
+	return ids
+}
+
+type backendLeaser interface {
+	Acquire(ctx context.Context) (Backend, func(), error)
+}
+
 type schedulerBackend struct {
 	sched *engine.BatchScheduler
 	ids   []string
@@ -31,11 +44,7 @@ type schedulerBackend struct {
 
 // NewSchedulerBackend wraps a continuous-batching BatchScheduler as a server Backend.
 func NewSchedulerBackend(sched *engine.BatchScheduler, modelSize string) Backend {
-	ids := []string{"plamo-3-translate"}
-	if s := strings.TrimSpace(modelSize); s != "" {
-		ids = append(ids, "plamo-3-translate-"+s)
-	}
-	return &schedulerBackend{sched: sched, ids: ids}
+	return &schedulerBackend{sched: sched, ids: ModelIDsForSize(modelSize)}
 }
 
 func (b *schedulerBackend) ModelIDs() []string              { return b.ids }
@@ -53,11 +62,7 @@ type speculativeBackend struct {
 
 // NewSpeculativeBackend wraps a SpeculativeEngine as a single-stream server Backend.
 func NewSpeculativeBackend(spec *engine.SpeculativeEngine, modelSize string) Backend {
-	ids := []string{"plamo-3-translate"}
-	if s := strings.TrimSpace(modelSize); s != "" {
-		ids = append(ids, "plamo-3-translate-"+s)
-	}
-	return &speculativeBackend{spec: spec, ids: ids}
+	return &speculativeBackend{spec: spec, ids: ModelIDsForSize(modelSize)}
 }
 
 func (b *speculativeBackend) ModelIDs() []string { return b.ids }
@@ -77,11 +82,7 @@ type speculativeBatchBackend struct {
 
 // NewSpeculativeBatchBackend wraps a SpeculativeBatchScheduler as a concurrent server Backend.
 func NewSpeculativeBatchBackend(sched *engine.SpeculativeBatchScheduler, modelSize string) Backend {
-	ids := []string{"plamo-3-translate"}
-	if s := strings.TrimSpace(modelSize); s != "" {
-		ids = append(ids, "plamo-3-translate-"+s)
-	}
-	return &speculativeBatchBackend{sched: sched, ids: ids}
+	return &speculativeBatchBackend{sched: sched, ids: ModelIDsForSize(modelSize)}
 }
 
 func (b *speculativeBatchBackend) ModelIDs() []string  { return b.ids }
@@ -136,6 +137,13 @@ func (s *Server) recordServer(fn func(*profile.ServerProfile)) {
 	s.profMu.Lock()
 	fn(&s.prof.Server)
 	s.profMu.Unlock()
+}
+
+func (s *Server) acquireBackend(ctx context.Context) (Backend, func(), error) {
+	if leaser, ok := s.backend.(backendLeaser); ok {
+		return leaser.Acquire(ctx)
+	}
+	return s.backend, func() {}, nil
 }
 
 func (s *Server) acquireSlot(ctx context.Context) (func(), float64, error) {

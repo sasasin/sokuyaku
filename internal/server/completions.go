@@ -132,36 +132,30 @@ func makeCompletionChunk(id, model string, created int64, text string, finish an
 	}
 }
 
-func (s *Server) decodeCompletionReq(w http.ResponseWriter, r *http.Request) (completionRequest, []string, []int32, bool) {
+func (s *Server) parseCompletionReq(w http.ResponseWriter, r *http.Request) (completionRequest, []string, bool) {
 	var req completionRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&req); err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "invalid JSON request body")
-		return req, nil, nil, false
+		return req, nil, false
 	}
 	if req.Prompt == "" {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "prompt must not be empty")
-		return req, nil, nil, false
+		return req, nil, false
 	}
 	stops, err := parseStopList(req.Stop)
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
-		return req, nil, nil, false
+		return req, nil, false
 	}
 	if req.MaxTokens <= 0 {
 		req.MaxTokens = 512
-	}
-	addBOS := !strings.HasPrefix(req.Prompt, pfml3.BOS)
-	promptIDs := s.backend.Tokenizer().Encode(req.Prompt, addBOS)
-	if len(promptIDs)+req.MaxTokens > s.backend.MaxContext() {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "prompt + max_tokens exceeds context length")
-		return req, nil, nil, false
 	}
 	if req.Model == "" {
 		if ids := s.backend.ModelIDs(); len(ids) > 0 {
 			req.Model = ids[0]
 		}
 	}
-	return req, stops, promptIDs, true
+	return req, stops, true
 }
 
 type completionCall struct {
@@ -173,7 +167,7 @@ type completionCall struct {
 }
 
 func (s *Server) handleCompletions(w http.ResponseWriter, r *http.Request) {
-	req, stops, promptIDs, ok := s.decodeCompletionReq(w, r)
+	req, stops, ok := s.parseCompletionReq(w, r)
 	if !ok {
 		return
 	}
@@ -187,6 +181,25 @@ func (s *Server) handleCompletions(w http.ResponseWriter, r *http.Request) {
 	defer release()
 	s.recordServer(func(sp *profile.ServerProfile) { sp.QueueWaitMS += waitMS })
 
+	be, releaseBackend, err := s.acquireBackend(r.Context())
+	if err != nil {
+		if r.Context().Err() != nil {
+			s.recordServer(func(sp *profile.ServerProfile) { sp.Cancelled++ })
+			return
+		}
+		s.recordServer(func(sp *profile.ServerProfile) { sp.Errors++ })
+		writeOpenAIError(w, http.StatusInternalServerError, "server_error", err.Error())
+		return
+	}
+	defer releaseBackend()
+
+	addBOS := !strings.HasPrefix(req.Prompt, pfml3.BOS)
+	promptIDs := be.Tokenizer().Encode(req.Prompt, addBOS)
+	if len(promptIDs)+req.MaxTokens > be.MaxContext() {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "prompt + max_tokens exceeds context length")
+		return
+	}
+
 	call := completionCall{
 		req:       req,
 		stops:     stops,
@@ -195,13 +208,13 @@ func (s *Server) handleCompletions(w http.ResponseWriter, r *http.Request) {
 		created:   time.Now().Unix(),
 	}
 	if req.Stream {
-		s.runStreamCompletion(w, r, call)
+		s.runStreamCompletion(w, r, be, call)
 		return
 	}
-	s.runJSONCompletion(w, r, call)
+	s.runJSONCompletion(w, r, be, call)
 }
 
-func (s *Server) runStreamCompletion(w http.ResponseWriter, r *http.Request, call completionCall) {
+func (s *Server) runStreamCompletion(w http.ResponseWriter, r *http.Request, be Backend, call completionCall) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeOpenAIError(w, http.StatusInternalServerError, "server_error", "streaming unsupported")
@@ -212,12 +225,12 @@ func (s *Server) runStreamCompletion(w http.ResponseWriter, r *http.Request, cal
 	w.Header().Set("Connection", "keep-alive")
 	w.WriteHeader(http.StatusOK)
 
-	decoder := s.backend.Tokenizer().NewStreamDecoder(true)
+	decoder := be.Tokenizer().NewStreamDecoder(true)
 	filter := newStopFilter(call.stops)
 	var sseMS float64
 	stopHit := false
 
-	res, err := s.backend.Generate(r.Context(), engine.GenerateRequest{
+	res, err := be.Generate(r.Context(), engine.GenerateRequest{
 		PromptIDs: call.promptIDs,
 		MaxTokens: call.req.MaxTokens,
 		OnToken: func(tok int32) bool {
@@ -271,13 +284,13 @@ func (s *Server) runStreamCompletion(w http.ResponseWriter, r *http.Request, cal
 	s.recordServer(func(sp *profile.ServerProfile) { sp.SSEWriteMS += sseMS })
 }
 
-func (s *Server) runJSONCompletion(w http.ResponseWriter, r *http.Request, call completionCall) {
-	decoder := s.backend.Tokenizer().NewStreamDecoder(true)
+func (s *Server) runJSONCompletion(w http.ResponseWriter, r *http.Request, be Backend, call completionCall) {
+	decoder := be.Tokenizer().NewStreamDecoder(true)
 	filter := newStopFilter(call.stops)
 	var out strings.Builder
 	stopHit := false
 
-	res, err := s.backend.Generate(r.Context(), engine.GenerateRequest{
+	res, err := be.Generate(r.Context(), engine.GenerateRequest{
 		PromptIDs: call.promptIDs,
 		MaxTokens: call.req.MaxTokens,
 		OnToken: func(tok int32) bool {

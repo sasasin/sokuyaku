@@ -30,6 +30,8 @@ type cliOpts struct {
 	output      string
 	maxTokens   int
 	maxBatch    int
+	lazyLoad    bool
+	idleUnload  int
 	showProfile bool
 	cpuProfile  string
 	memProfile  string
@@ -60,6 +62,8 @@ func printUsage() {
   --max-tokens N           最大生成トークン数（既定: 2048）
   --max-batch N            ドキュメント翻訳・serve の最大並列バッチ数: 1..64（既定: 8）
   --listen ADDR            serve の待受アドレス（既定: 127.0.0.1:8080）
+  --lazy-load              serve 起動時にモデルをロードせず、初回リクエスト時にロードする
+  --idle-unload SEC        serve で無通信が SEC 秒続いたらモデルを解放する（0 で無効、既定: 0）
   --ctx N                  最大コンテキスト長（既定: 16384）
   --profile                実行後にステージ別プロファイルを標準エラーへ出力する
   --cpuprofile PATH        Go CPU プロファイルを書き出すファイルパス（任意）
@@ -79,6 +83,18 @@ func parsePositiveInt(flagName string, getVal func() (string, error)) (int, erro
 	n, err := strconv.Atoi(raw)
 	if err != nil || n <= 0 {
 		return 0, fmt.Errorf("不正な %s 値: %s", flagName, raw)
+	}
+	return n, nil
+}
+
+func parseNonNegativeInt(flagName string, getVal func() (string, error)) (int, error) {
+	raw, err := getVal()
+	if err != nil {
+		return 0, err
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("不正な %s 値: %s（0 以上の整数を指定してください）", flagName, raw)
 	}
 	return n, nil
 }
@@ -125,6 +141,10 @@ func applyFlag(opts *cliOpts, name string, getVal func() (string, error)) error 
 		opts.gpu, err = getVal()
 	case "--listen":
 		opts.listen, err = getVal()
+	case "--lazy-load":
+		opts.lazyLoad = true
+	case "--idle-unload":
+		opts.idleUnload, err = parseNonNegativeInt("--idle-unload", getVal)
 	case "--ctx":
 		opts.maxCtx, err = parsePositiveInt("--ctx", getVal)
 	case "--from":

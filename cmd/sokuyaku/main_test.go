@@ -94,6 +94,41 @@ func TestParseArgsAndRun(t *testing.T) {
 			t.Fatalf("expected error for --draft-model %s", bad)
 		}
 	}
+	sopts, err := parseArgs([]string{"serve", "--lazy-load", "--idle-unload", "300"})
+	if err != nil {
+		t.Fatalf("parseArgs serve lazy/idle: %v", err)
+	}
+	if !sopts.lazyLoad || sopts.idleUnload != 300 {
+		t.Fatalf("unexpected serve opts: lazyLoad=%v idleUnload=%d", sopts.lazyLoad, sopts.idleUnload)
+	}
+	for _, tc := range []struct {
+		args []string
+		want int
+	}{
+		{[]string{"serve", "--idle-unload", "0"}, 0},
+		{[]string{"serve", "--idle-unload=60"}, 60},
+	} {
+		got, err := parseArgs(tc.args)
+		if err != nil || got.idleUnload != tc.want {
+			t.Fatalf("parseArgs(%v) = (%d, %v), want (%d, nil)", tc.args, got.idleUnload, err, tc.want)
+		}
+	}
+	for _, bad := range []string{"-1", "abc"} {
+		if _, err := parseArgs([]string{"serve", "--idle-unload", bad}); err == nil {
+			t.Fatalf("expected error for --idle-unload %s", bad)
+		}
+	}
+}
+
+func TestResolveServeModelPathMissingFile(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "does-not-exist.gguf")
+	opts, err := parseArgs([]string{"serve", "--lazy-load", "--model-path", missing})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolveServeModelPath(opts); err == nil {
+		t.Fatal("expected error for missing --model-path")
+	}
 }
 
 func TestComputeEffectiveCtx(t *testing.T) {
