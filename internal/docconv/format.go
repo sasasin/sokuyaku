@@ -2,8 +2,11 @@ package docconv
 
 import (
 	"bytes"
+	"errors"
+	"net/http"
 	"path"
 	"strings"
+	"unicode/utf8"
 )
 
 // Format identifies a supported document format.
@@ -16,18 +19,45 @@ const (
 	FormatMarkdown Format = "markdown"
 	// FormatHTML represents HTML or XHTML markup.
 	FormatHTML Format = "html"
-	// FormatPDF represents a PDF binary document.
-	FormatPDF Format = "pdf"
 )
 
-func detectByContentType(contentType string) Format {
+// ErrUnsupportedFormat is returned when input is binary or not a supported text format.
+var ErrUnsupportedFormat = errors.New("未対応の形式です（対応形式: HTML / Markdown / テキスト）")
+
+func normalizeMediaType(contentType string) string {
 	ct := strings.ToLower(strings.TrimSpace(contentType))
 	if semi := strings.IndexByte(ct, ';'); semi >= 0 {
 		ct = strings.TrimSpace(ct[:semi])
 	}
-	switch ct {
-	case "application/pdf":
-		return FormatPDF
+	return ct
+}
+
+func hasBinaryByte(b []byte) bool {
+	for _, c := range b {
+		if c < 0x20 && c != '\t' && c != '\n' && c != '\r' && c != '\f' {
+			return true
+		}
+	}
+	return false
+}
+
+func isUnsupportedInput(contentType string, body []byte) bool {
+	ct := normalizeMediaType(contentType)
+	if ct != "" && !strings.HasPrefix(ct, "text/") && ct != "application/xhtml+xml" && ct != "application/octet-stream" {
+		return true
+	}
+	if len(body) == 0 {
+		return false
+	}
+	if hasBinaryByte(body) || !utf8.Valid(body) {
+		return true
+	}
+	sniffed := normalizeMediaType(http.DetectContentType(body))
+	return sniffed == "application/pdf" || sniffed == "application/postscript"
+}
+
+func detectByContentType(contentType string) Format {
+	switch normalizeMediaType(contentType) {
 	case "text/html", "application/xhtml+xml":
 		return FormatHTML
 	case "text/markdown", "text/x-markdown":
@@ -45,8 +75,6 @@ func detectByExtension(pathOrURL string) Format {
 		clean = clean[:q]
 	}
 	switch strings.ToLower(path.Ext(clean)) {
-	case ".pdf":
-		return FormatPDF
 	case ".html", ".htm", ".xhtml":
 		return FormatHTML
 	case ".md", ".markdown":
@@ -80,12 +108,9 @@ func detectByBody(head []byte) Format {
 	return FormatText
 }
 
-// DetectFormat determines document format from PDF magic bytes, HTTP Content-Type,
+// DetectFormat determines document format from HTTP Content-Type,
 // path/URL extension, and body content sniffing.
 func DetectFormat(contentType, pathOrURL string, head []byte) Format {
-	if bytes.HasPrefix(head, []byte("%PDF-")) {
-		return FormatPDF
-	}
 	if f := detectByContentType(contentType); f != "" && f != FormatText {
 		return f
 	}

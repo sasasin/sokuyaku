@@ -55,7 +55,7 @@ func printUsage() {
   --from LANG              翻訳元言語コード（省略時は自動検出）
   --to LANG                翻訳先言語コード（既定: ja）
   --form STYLE             日本語出力の文体: plain | polite
-  --format FMT             出力形式: same（既定、PDF は markdown）| markdown
+  --format FMT             出力形式: same（既定）| markdown
   -o, --output PATH        翻訳結果の出力先ファイルパス（省略時は標準出力）
   --max-tokens N           最大生成トークン数（既定: 2048）
   --max-batch N            ドキュメント翻訳・serve の最大並列バッチ数: 1..64（既定: 8）

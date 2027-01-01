@@ -7,7 +7,7 @@
 - **対象特化**: `pfnet/plamo-3-translate-{0.8b,2b,8b}-GGUF`（`Q4_K_M`: 量子化型 `Q4_K` / `Q6_K` / `F32`）に特化した Linux ネイティブ Vulkan 推論エンジン & 翻訳 CLI（一次ターゲット: AMD Radeon AI PRO R9700 + Mesa RADV Vulkan）。
 - **2 つのインターフェース**:
   - `sokuyaku serve`: raw `POST /v1/completions` / `GET /v1/models`（ブラウザ拡張 `sakutto` Local server backend 互換）
-  - `sokuyaku` CLI: `stdin` / URL / ローカルファイルを受け取り、HTML / TXT / PDF / Markdown を自動判定して `stdout` または `-o` へ出力
+  - `sokuyaku` CLI: `stdin` / URL / ローカルファイルを受け取り、HTML / TXT / Markdown を自動判定して `stdout` または `-o` へ出力
 - **外部 Go 依存の隔離**: 推論エンジン層（`internal/vk`, `internal/spirv`, `internal/gguf`, `internal/quant`, `internal/tokenizer`, `internal/pfml3`, `internal/oracle`, `internal/engine`, `internal/server`, `internal/profile`）は外部 Go モジュール依存ゼロを維持する。Phase 3 の `internal/docconv` のみ純 Go（CGO なし）の外部ライブラリを許可する。
 - **ビルド時 SDK 不要**: Vulkan SDK ヘッダ・`glslc`・ROCm SDK を使わず、`dlopen("libvulkan.so.1")` と純 Go SPIR-V 1.6 直接生成を維持する。
 - **歴史的経緯・旧名を書かない**: README・ドキュメント・コメントに過去実装との比較や別プロジェクト名を残さない（出典記載は `THIRD_PARTY_NOTICES.md` のみ）。
@@ -24,7 +24,7 @@
 - `internal/tokenizer` / `internal/pfml3`: Aho-Corasick + reverse Viterbi トークナイザと PFML3 プロンプト整形
 - `internal/quant` / `internal/oracle` / `internal/benchdata`: `Q4_K`/`Q6_K`/`F32` 参照実装・FP32 CPU オラクル・ベンチ用コーパス
 - `internal/server`: `sakutto` 互換 HTTP サーバ (`GET /health`, `GET /v1/models`, raw `POST /v1/completions` SSE/非 SSE)
-- `internal/docconv`: 純 Go・CGO なしの入力取得・形式自動判定・`goldmark` AST 保護翻訳・HTML/PDF/TXT 相互変換（外部依存はこのパッケージに限定）
+- `internal/docconv`: 純 Go・CGO なしの入力取得・形式自動判定・`goldmark` AST 保護翻訳・HTML/Markdown/TXT 相互変換（外部依存はこのパッケージに限定）
 - `tools/verify`: 排他ロック付き品質ゲート・ベンチマーク・差分集計ランナー（衛生・`short` ガード・3 層デッドコード・構造品質・クラッシュ検知）
 - `docs/verification-guide.md`: 検証ポリシー・ベースライン・環境変数仕様・プロファイリング手順
 - `docs/code-quality-guide.md`: Go 静的品質基準・リンタ選定・構造上限

@@ -56,12 +56,11 @@ echo "Hello world." | sokuyaku --model 2b --from en --to ja --form plain -o out.
 echo "こんにちは。" | sokuyaku --model 8b --to en --output out_en.txt
 echo "Software performance engineering starts with reliable measurement." | sokuyaku --model 8b --draft-model 0.8b
 
-# ローカルファイル / URL 翻訳（HTML / TXT / PDF / Markdown 自動判定、コードブロック・画像・インラインコード保持）
+# ローカルファイル / URL 翻訳（HTML / TXT / Markdown 自動判定、コードブロック・画像・インラインコード保持）
 sokuyaku README.md -o README.ja.md
 sokuyaku https://example.com/article.html --format same -o article.ja.html
 sokuyaku https://example.com/article.html --format markdown -o article.ja.md
-sokuyaku paper.pdf -o paper.ja.md
-sokuyaku paper.pdf --max-batch 8 -o paper.ja.md
+sokuyaku article.md --max-batch 8 -o article.ja.md
 
 # ステージ別プロファイル・pprof 出力
 echo "Hello world." | sokuyaku --profile --cpuprofile cpu.prof --memprofile mem.prof
@@ -99,7 +98,7 @@ sokuyaku --help
 - `--from`: 翻訳元言語コード（省略時は自動検出）
 - `--to`: 翻訳先言語コード（既定: `ja`）
 - `--form`: 日本語出力の文体（`plain` / `polite`）
-- `--format`: 出力形式（`same` 既定・PDF 入力時は自動で `markdown` / `markdown`）
+- `--format`: 出力形式（`same` 既定 / `markdown`）
 - `-o`, `--output`: 翻訳結果の出力先ファイルパス（省略時は標準出力）
 - `--max-tokens`: 最大生成トークン数（既定: `2048`）
 - `--max-batch`: ドキュメント翻訳・`serve` の最大並列バッチ数（`1..64`、既定: `8`）

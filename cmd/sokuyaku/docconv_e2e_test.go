@@ -12,68 +12,6 @@ import (
 	"time"
 )
 
-func buildTestPDF(text string) []byte {
-	stream := fmt.Sprintf("BT\n/F1 12 Tf\n72 720 Td\n(%s) Tj\nET\n", text)
-	objs := []string{
-		"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
-		"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
-		"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n",
-		fmt.Sprintf("4 0 obj\n<< /Length %d >>\nstream\n%sendstream\nendobj\n", len(stream), stream),
-		"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
-	}
-	var buf bytes.Buffer
-	buf.WriteString("%PDF-1.4\n")
-	offs := make([]int, len(objs))
-	for i, o := range objs {
-		offs[i] = buf.Len()
-		buf.WriteString(o)
-	}
-	xrefOff := buf.Len()
-	fmt.Fprintf(&buf, "xref\n0 %d\n0000000000 65535 f \n", len(objs)+1)
-	for _, off := range offs {
-		fmt.Fprintf(&buf, "%010d 00000 n \n", off)
-	}
-	fmt.Fprintf(&buf, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(objs)+1, xrefOff)
-	return buf.Bytes()
-}
-
-func buildMultiPageTestPDF(pages []string) []byte {
-	n := len(pages)
-	fontObjID := 3 + 2*n
-	kids := make([]string, n)
-	objs := make([]string, 0, 3+2*n)
-	objs = append(objs, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
-	for i := range n {
-		kids[i] = fmt.Sprintf("%d 0 R", 3+2*i)
-	}
-	objs = append(objs, fmt.Sprintf("2 0 obj\n<< /Type /Pages /Kids [%s] /Count %d >>\nendobj\n", strings.Join(kids, " "), n))
-	for i, text := range pages {
-		pageID := 3 + 2*i
-		contentID := pageID + 1
-		stream := fmt.Sprintf("BT\n/F1 12 Tf\n72 720 Td\n(%s) Tj\nET\n", text)
-		objs = append(objs,
-			fmt.Sprintf("%d 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents %d 0 R /Resources << /Font << /F1 %d 0 R >> >> >>\nendobj\n", pageID, contentID, fontObjID),
-			fmt.Sprintf("%d 0 obj\n<< /Length %d >>\nstream\n%sendstream\nendobj\n", contentID, len(stream), stream),
-		)
-	}
-	objs = append(objs, fmt.Sprintf("%d 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n", fontObjID))
-
-	var buf bytes.Buffer
-	buf.WriteString("%PDF-1.4\n")
-	offs := make([]int, len(objs))
-	for i, o := range objs {
-		offs[i] = buf.Len()
-		buf.WriteString(o)
-	}
-	xrefOff := buf.Len()
-	fmt.Fprintf(&buf, "xref\n0 %d\n0000000000 65535 f \n", len(objs)+1)
-	for _, off := range offs {
-		fmt.Fprintf(&buf, "%010d 00000 n \n", off)
-	}
-	fmt.Fprintf(&buf, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(objs)+1, xrefOff)
-	return buf.Bytes()
-}
-
 func runDocE2ECase(t *testing.T, args []string) string {
 	t.Helper()
 	opts, err := parseArgs(args)
@@ -132,17 +70,7 @@ func TestDocConvCLIE2E08B(t *testing.T) {
 		t.Fatalf("URL markdown output unexpected:\n%s", urlOut)
 	}
 
-	// 4. PDF file defaults to Markdown output.
-	pdfPath := filepath.Join(tmp, "note.pdf")
-	if err := os.WriteFile(pdfPath, buildTestPDF("Hello PDF document."), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	pdfOut := runDocE2ECase(t, []string{"--model", "0.8b", "--from", "en", "--to", "ja", pdfPath})
-	if strings.TrimSpace(pdfOut) == "" || strings.Contains(pdfOut, "%PDF") {
-		t.Fatalf("PDF output unexpected:\n%s", pdfOut)
-	}
-
-	// 5. Plain TXT file.
+	// 4. Plain TXT file.
 	txtPath := filepath.Join(tmp, "note.txt")
 	if err := os.WriteFile(txtPath, []byte("First paragraph.\n\nSecond paragraph."), 0o600); err != nil {
 		t.Fatal(err)
@@ -202,15 +130,6 @@ func TestDocConvCLIBatchExactMatch08B(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	pdfPages := make([]string, 8)
-	for i := range pdfPages {
-		pdfPages[i] = fmt.Sprintf("Page %d explains how the translation engine processes independent document chunks safely.", i+1)
-	}
-	pdfPath := filepath.Join(tmp, "batch.pdf")
-	if err := os.WriteFile(pdfPath, buildMultiPageTestPDF(pdfPages), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
 	cases := []struct {
 		name string
 		path string
@@ -218,7 +137,6 @@ func TestDocConvCLIBatchExactMatch08B(t *testing.T) {
 	}{
 		{name: "txt", path: txtPath},
 		{name: "markdown", path: mdPath, keep: []string{"`sokuyaku serve`", "](https://example.com/arch)", "```sh\necho keep-batch-code\n```", "![topology](https://example.com/topology.png)", "`--profile`"}},
-		{name: "pdf", path: pdfPath},
 	}
 
 	for _, tc := range cases {

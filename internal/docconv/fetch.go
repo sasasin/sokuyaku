@@ -112,6 +112,9 @@ func LoadSource(ctx context.Context, input string, stdin io.Reader, prof *profil
 		}
 	}
 
+	if isUnsupportedInput(src.ContentType, src.Bytes) {
+		return nil, ErrUnsupportedFormat
+	}
 	src.Format = DetectFormat(src.ContentType, src.Location, src.Bytes)
 	if prof != nil {
 		prof.Documents++

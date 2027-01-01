@@ -379,9 +379,12 @@ func runDocumentTranslate(ctx context.Context, opts cliOpts, src *docconv.Source
 		return 1
 	}
 	var translated string
-	if opts.draftModel != "" {
+	switch {
+	case plan.ChunkCount() == 0:
+		translated, err = plan.Assemble(nil, &sp.DocConv)
+	case opts.draftModel != "":
 		translated, err = translatePlanWithSpeculative(ctx, opts, plan, sp)
-	} else {
+	default:
 		translated, err = translatePlanStandard(ctx, opts, plan, sp)
 	}
 	if err != nil {
@@ -479,7 +482,7 @@ func runTranslate(opts cliOpts, in io.Reader, out io.Writer) int {
 		fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
 		return 1
 	}
-	if src.Format != docconv.FormatPDF && strings.TrimSpace(string(src.Bytes)) == "" {
+	if strings.TrimSpace(string(src.Bytes)) == "" {
 		fmt.Fprintf(os.Stderr, "ERROR: 入力テキストが空です\n")
 		return 1
 	}
