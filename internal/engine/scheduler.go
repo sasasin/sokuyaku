@@ -119,9 +119,9 @@ func (s *BatchScheduler) finishReq(r *schedReq, err error) {
 	r.done <- schedOutcome{res: r.res, err: err}
 }
 
-func (s *BatchScheduler) prefillAdmittedReq(r *schedReq) bool {
-	if !s.eng.HasCoopMat() || len(r.req.PromptIDs) < 2 {
-		return true
+func (s *BatchScheduler) appendRaggedReq(r *schedReq, ragged *[]BatchItem) (int, bool) {
+	if len(r.req.PromptIDs) < 2 {
+		return 0, false
 	}
 	startPos := 0
 	if s.eng.prefixCache != nil {
@@ -132,19 +132,41 @@ func (s *BatchScheduler) prefillAdmittedReq(r *schedReq) bool {
 		}
 	}
 	prefix := r.req.PromptIDs[startPos : len(r.req.PromptIDs)-1]
-	if len(prefix) > 0 {
-		if _, err := s.eng.ForwardPrefill(prefix, startPos, r.slot, false, false); err != nil {
-			s.freeSlots = append(s.freeSlots, r.slot)
-			s.finishReq(r, err)
-			return false
-		}
-		if s.eng.prefixCache != nil && startPos == 0 {
-			s.eng.storePrefix(r.req.PromptIDs[:len(r.req.PromptIDs)-1], r.slot)
-		}
+	for j, tok := range prefix {
+		*ragged = append(*ragged, BatchItem{Token: tok, Pos: startPos + j, Slot: r.slot})
 	}
 	r.prefillIdx = len(r.req.PromptIDs) - 1
 	r.pos = r.prefillIdx
-	return true
+	return startPos, len(prefix) > 0
+}
+
+func (s *BatchScheduler) prefillAdmittedBatch(admitted []*schedReq) []*schedReq {
+	if len(admitted) == 0 || !s.eng.HasCoopMat() {
+		return admitted
+	}
+	var ragged []BatchItem
+	var saveCache []*schedReq
+	for _, r := range admitted {
+		if startPos, hadPrefix := s.appendRaggedReq(r, &ragged); hadPrefix && startPos == 0 {
+			saveCache = append(saveCache, r)
+		}
+	}
+	if len(ragged) == 0 {
+		return admitted
+	}
+	if err := s.eng.ForwardPrefillRagged(ragged); err != nil {
+		for _, r := range admitted {
+			s.freeSlots = append(s.freeSlots, r.slot)
+			s.finishReq(r, err)
+		}
+		return nil
+	}
+	if s.eng.prefixCache != nil {
+		for _, r := range saveCache {
+			s.eng.storePrefix(r.req.PromptIDs[:len(r.req.PromptIDs)-1], r.slot)
+		}
+	}
+	return admitted
 }
 
 func (s *BatchScheduler) pruneAndAdmit(active []*schedReq) ([]*schedReq, bool) {
@@ -190,11 +212,7 @@ func (s *BatchScheduler) pruneAndAdmit(active []*schedReq) ([]*schedReq, bool) {
 		admitted = append(admitted, r)
 	}
 	s.mu.Unlock()
-	for _, r := range admitted {
-		if s.prefillAdmittedReq(r) {
-			active = append(active, r)
-		}
-	}
+	active = append(active, s.prefillAdmittedBatch(admitted)...)
 	return active, false
 }
 

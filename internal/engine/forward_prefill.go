@@ -99,14 +99,15 @@ func (e *Engine) recordLayerPrefill(cb *vk.CommandBuffer, lw *gpuLayer, nextNorm
 }
 
 func (e *Engine) prefillChunk(tokens []int32, startPos, slot int, wantLogits, needArgmax bool) (int32, error) {
-	batchT := uint32(len(tokens))
+	items := make([]BatchItem, len(tokens))
 	for i, tok := range tokens {
-		base := i * 4
-		e.scratch.metaPtr[base+0] = uint32(tok)
-		e.scratch.metaPtr[base+1] = uint32(startPos + i)
-		e.scratch.metaPtr[base+2] = uint32(slot)
-		e.scratch.metaPtr[base+3] = 0
+		items[i] = BatchItem{Token: tok, Pos: startPos + i, Slot: slot}
 	}
+	return e.prefillRaggedChunk(items, wantLogits, needArgmax)
+}
+
+func (e *Engine) prefillRaggedChunk(items []BatchItem, wantLogits, needArgmax bool) (int32, error) {
+	batchT := e.fillBatchMeta(items)
 
 	cb := e.cb
 	if err := e.ctx.BeginCmd(cb, vk.CmdUsageOneTime); err != nil {
@@ -182,6 +183,35 @@ func (e *Engine) prefillChunk(tokens []int32, startPos, slot int, wantLogits, ne
 		return 0, nil
 	}
 	return int32(*e.scratch.hostTok), nil
+}
+
+// ForwardPrefillRagged populates KV caches across multiple slots/positions in shared CoopMat chunks of up to prefillMaxT.
+// Tokens belonging to the same slot must be ordered by strictly increasing Pos.
+func (e *Engine) ForwardPrefillRagged(items []BatchItem) error {
+	if !e.HasCoopMat() {
+		return fmt.Errorf("cooperative matrix prefill unavailable")
+	}
+	if len(items) == 0 {
+		return nil
+	}
+	for i, it := range items {
+		if it.Pos < 0 || it.Pos >= e.MaxCtx {
+			return fmt.Errorf("ragged prefill[%d] pos %d out of range [0, %d)", i, it.Pos, e.MaxCtx)
+		}
+		if it.Token < 0 || int(it.Token) >= e.Config.VocabSize {
+			return fmt.Errorf("ragged prefill[%d] token %d out of vocab [0, %d)", i, it.Token, e.Config.VocabSize)
+		}
+		if it.Slot < 0 || it.Slot >= e.MaxBatch {
+			return fmt.Errorf("ragged prefill[%d] slot %d out of range [0, %d)", i, it.Slot, e.MaxBatch)
+		}
+	}
+	for off := 0; off < len(items); off += prefillMaxT {
+		end := min(off+prefillMaxT, len(items))
+		if _, err := e.prefillRaggedChunk(items[off:end], false, false); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ForwardPrefill processes tokens into slot's KV cache starting at startPos using FP16 CoopMat GEMM
