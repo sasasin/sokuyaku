@@ -26,7 +26,7 @@ const MaxVerifyBatchLimit = 128
 const maxFP32Batch = MaxVerifyLimit
 
 // prefillMaxT is the maximum prompt chunk size processed in a single CoopMat prefill command buffer.
-const prefillMaxT = 512
+const prefillMaxT = 1024
 
 // Options configures loading a PLaMo 3 Translate model on Vulkan.
 type Options struct {
