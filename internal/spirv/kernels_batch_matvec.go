@@ -116,25 +116,28 @@ func emitMatVecQ4KBatchSoARow(kb *KernelBuilder, bufs q4kSoABufs, a matVecBatchA
 		kb.StoreLocal(accs[bi], kb.CF0)
 	}
 
-	kb.ForU32DontUnroll(kb.C0, nBlocks, kb.C4, func(b0 uint32) {
-		b := kb.IAdd(b0, bLane)
-		bOk := kb.ULt(b, nBlocks)
-		bSafe := kb.Select(kb.TU32, bOk, b, kb.C0)
-		p := loadQ4KSoARow(kb, bufs, q4kSoALoadReq{rowBlkBase: rowBlk, bSafe: bSafe, lane8: lane8, g: g, bOk: bOk})
-		xBase := kb.IAdd(kb.Shl(bSafe, c6), xOff)
+	dctx := q4kSoADotCtx{shifts: shifts, c0F: c0F}
+	nFull := kb.BitAnd(nBlocks, kb.M.ConstantU32(kb.TU32, ^uint32(3)))
+	rem := kb.BitAnd(nBlocks, kb.C3)
+	accumBlk := func(b uint32) {
+		p := loadQ4KSoARowUnchecked(kb, bufs, rowBlk, b, lane8, g)
+		xBase := kb.IAdd(kb.Shl(b, c6), xOff)
 		for w := range uint32(4) {
-			qsW := kb.Extract(kb.TU32, p.qsV4, w)
-			var w0s, w1s [4]uint32
-			for k := range uint32(4) {
-				bVal := kb.Shr(qsW, shifts[k])
-				w0s[k] = kb.FSub(kb.FMul(p.d0, kb.U32ToF32(kb.BitAnd(bVal, c0F))), p.min0)
-				w1s[k] = kb.FSub(kb.FMul(p.d1, kb.U32ToF32(kb.BitAnd(kb.Shr(bVal, kb.C4), c0F))), p.min1)
-			}
+			w0s, w1s := dequantQ4KSoAWordPair(kb, dctx, p, w)
 			emitBatchAccumWord(kb, batchAccumReq{
 				a: a, accs: accs, w0: w0s, w1: w1s,
 				colsV4: colsV4, xwBase: kb.IAdd(xBase, kb.M.ConstantU32(kb.TU32, w)), hiOff: 8,
 			})
 		}
+	}
+	kb.ForU32DontUnroll(kb.C0, nFull, kb.C4, func(b0 uint32) {
+		accumBlk(kb.IAdd(b0, bLane))
+	})
+	kb.If(kb.INe(rem, kb.C0), func() {
+		b := kb.IAdd(nFull, bLane)
+		kb.If(kb.ULt(b, nBlocks), func() {
+			accumBlk(b)
+		})
 	})
 	emitBatchStoreRows(kb, a, accs, rows)
 }
@@ -187,12 +190,11 @@ func emitMatVecQ6KBatchSoARow(kb *KernelBuilder, bufs q6kSoABufs, a matVecBatchA
 		kb.StoreLocal(accs[bi], kb.CF0)
 	}
 
-	kb.ForU32DontUnroll(kb.C0, nBlocks, kb.C4, func(b0 uint32) {
-		b := kb.IAdd(b0, bLane)
-		bOk := kb.ULt(b, nBlocks)
-		bSafe := kb.Select(kb.TU32, bOk, b, kb.C0)
-		p := loadQ6KSoARow(kb, bufs, rowBlk, bSafe, bOk, li)
-		xBase := kb.IAdd(kb.Shl(bSafe, c6), xOff)
+	nFull := kb.BitAnd(nBlocks, kb.M.ConstantU32(kb.TU32, ^uint32(3)))
+	rem := kb.BitAnd(nBlocks, kb.C3)
+	accumBlk := func(b uint32) {
+		p := loadQ6KSoARowUnchecked(kb, bufs, rowBlk, b, li)
+		xBase := kb.IAdd(kb.Shl(b, c6), xOff)
 		for w := range uint32(4) {
 			qlW := kb.Extract(kb.TU32, p.qlV4, w)
 			qhW := kb.Extract(kb.TU32, p.qhV4, w)
@@ -210,6 +212,15 @@ func emitMatVecQ6KBatchSoARow(kb *KernelBuilder, bufs q6kSoABufs, a matVecBatchA
 				colsV4: colsV4, xwBase: kb.IAdd(xBase, kb.M.ConstantU32(kb.TU32, w)), hiOff: 16,
 			})
 		}
+	}
+	kb.ForU32DontUnroll(kb.C0, nFull, kb.C4, func(b0 uint32) {
+		accumBlk(kb.IAdd(b0, bLane))
+	})
+	kb.If(kb.INe(rem, kb.C0), func() {
+		b := kb.IAdd(nFull, bLane)
+		kb.If(kb.ULt(b, nBlocks), func() {
+			accumBlk(b)
+		})
 	})
 	emitBatchStoreRows(kb, a, accs, rows)
 }
@@ -281,6 +292,24 @@ func dequantQ4KSoAWordPair(kb *KernelBuilder, dctx q4kSoADotCtx, p q4kSoARowPara
 	return w0s, w1s
 }
 
+func emitBatchAccumTailPair(kb *KernelBuilder, r batchAccumPairReq, isUp uint32) {
+	for bi := range uint32(maxKernelBatch) {
+		cBi := kb.M.ConstantU32(kb.TU32, bi)
+		kb.If(kb.ULt(cBi, r.a.batch), func() {
+			xb := kb.IAdd(kb.IMul(cBi, r.colsV4), r.xwBase)
+			xv0 := kb.LoadVec4F32(r.a.xBuf, xb)
+			xv1 := kb.LoadVec4F32(r.a.xBuf, kb.IAdd(xb, kb.C8))
+			part := kb.CF0
+			for k := range uint32(4) {
+				part = kb.FMA(r.g0[k], kb.Extract(kb.TF32, xv0, k), part)
+				part = kb.FMA(r.g1[k], kb.Extract(kb.TF32, xv1, k), part)
+			}
+			kb.StoreLocal(r.gAccs[bi], kb.FAdd(kb.LoadLocal(kb.TF32, r.gAccs[bi]), kb.Select(kb.TF32, isUp, kb.CF0, part)))
+			kb.StoreLocal(r.uAccs[bi], kb.FAdd(kb.LoadLocal(kb.TF32, r.uAccs[bi]), kb.Select(kb.TF32, isUp, part, kb.CF0)))
+		})
+	}
+}
+
 func emitGateUpSwiGLUQ4KBatchSoARow(kb *KernelBuilder, bufs q4kSoABufs, a matVecBatchArgs, dFF uint32) {
 	c24 := kb.M.ConstantU32(kb.TU32, 24)
 	c6 := kb.M.ConstantU32(kb.TU32, 6)
@@ -305,13 +334,12 @@ func emitGateUpSwiGLUQ4KBatchSoARow(kb *KernelBuilder, bufs q4kSoABufs, a matVec
 		kb.StoreLocal(uAccs[bi], kb.CF0)
 	}
 
-	kb.ForU32DontUnroll(kb.C0, nBlocks, kb.C4, func(b0 uint32) {
-		b := kb.IAdd(b0, bLane)
-		bOk := kb.ULt(b, nBlocks)
-		bSafe := kb.Select(kb.TU32, bOk, b, kb.C0)
-		pg := loadQ4KSoARow(kb, bufs, q4kSoALoadReq{rowBlkBase: gBlk, bSafe: bSafe, lane8: lane8, g: g, bOk: bOk})
-		pu := loadQ4KSoARow(kb, bufs, q4kSoALoadReq{rowBlkBase: uBlk, bSafe: bSafe, lane8: lane8, g: g, bOk: bOk})
-		xBase := kb.IAdd(kb.Shl(bSafe, c6), xOff)
+	nFull := kb.BitAnd(nBlocks, kb.M.ConstantU32(kb.TU32, ^uint32(3)))
+	rem := kb.BitAnd(nBlocks, kb.C3)
+	accumPair := func(b uint32) {
+		pg := loadQ4KSoARowUnchecked(kb, bufs, gBlk, b, lane8, g)
+		pu := loadQ4KSoARowUnchecked(kb, bufs, uBlk, b, lane8, g)
+		xBase := kb.IAdd(kb.Shl(b, c6), xOff)
 		for w := range uint32(4) {
 			g0, g1 := dequantQ4KSoAWordPair(kb, dctx, pg, w)
 			u0, u1 := dequantQ4KSoAWordPair(kb, dctx, pu, w)
@@ -320,6 +348,31 @@ func emitGateUpSwiGLUQ4KBatchSoARow(kb *KernelBuilder, bufs q4kSoABufs, a matVec
 				colsV4: colsV4, xwBase: kb.IAdd(xBase, kb.M.ConstantU32(kb.TU32, w)),
 			})
 		}
+	}
+	kb.ForU32DontUnroll(kb.C0, nFull, kb.C4, func(b0 uint32) {
+		accumPair(kb.IAdd(b0, bLane))
+	})
+	kb.If(kb.INe(rem, kb.C0), func() {
+		kb.If(kb.IEq(rem, kb.C2), func() {
+			isUp := kb.UGe(bLane, kb.C2)
+			bTail := kb.IAdd(nFull, kb.BitAnd(bLane, kb.C1))
+			rBlk := kb.Select(kb.TU32, isUp, uBlk, gBlk)
+			p := loadQ4KSoARowUnchecked(kb, bufs, rBlk, bTail, lane8, g)
+			xBase := kb.IAdd(kb.Shl(bTail, c6), xOff)
+			for w := range uint32(4) {
+				w0, w1 := dequantQ4KSoAWordPair(kb, dctx, p, w)
+				emitBatchAccumTailPair(kb, batchAccumPairReq{
+					a: a, gAccs: gAccs, uAccs: uAccs, g0: w0, g1: w1,
+					colsV4: colsV4, xwBase: kb.IAdd(xBase, kb.M.ConstantU32(kb.TU32, w)),
+				}, isUp)
+			}
+		})
+		kb.If(kb.INe(rem, kb.C2), func() {
+			b := kb.IAdd(nFull, bLane)
+			kb.If(kb.ULt(b, nBlocks), func() {
+				accumPair(b)
+			})
+		})
 	})
 	emitBatchStoreGateUp(kb, a, gAccs, uAccs, dFF)
 }

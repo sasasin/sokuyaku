@@ -38,33 +38,28 @@ type qkNormArgs struct {
 }
 
 func emitHeadNormRoPEStore(kb *KernelBuilder, a qkNormArgs) {
-	c64 := kb.M.ConstantU32(kb.TU32, 64)
-
-	idx0 := kb.Shl(a.lane, kb.C1)
-	idx1 := kb.IAdd(idx0, kb.C1)
-	idx2 := kb.IAdd(idx0, c64)
-	idx3 := kb.IAdd(idx1, c64)
-
-	x0 := kb.LoadF32(a.srcBuf, kb.IAdd(a.srcBase, idx0))
-	x1 := kb.LoadF32(a.srcBuf, kb.IAdd(a.srcBase, idx1))
-	x2 := kb.LoadF32(a.srcBuf, kb.IAdd(a.srcBase, idx2))
-	x3 := kb.LoadF32(a.srcBuf, kb.IAdd(a.srcBase, idx3))
+	v0 := kb.LoadVec2F32(a.srcBuf, kb.IAdd(a.srcBase, a.lane))
+	v2 := kb.LoadVec2F32(a.srcBuf, kb.IAdd(a.srcBase, kb.IAdd(a.lane, kb.C32)))
+	x0, x1 := kb.Extract(kb.TF32, v0, 0), kb.Extract(kb.TF32, v0, 1)
+	x2, x3 := kb.Extract(kb.TF32, v2, 0), kb.Extract(kb.TF32, v2, 1)
 
 	c128 := kb.M.ConstantU32(kb.TU32, 128)
 	ss := kb.FMA(x0, x0, kb.FMA(x1, x1, kb.FMA(x2, x2, kb.FMul(x3, x3))))
 	tot := kb.SubgroupFAdd(ss)
 	inv := kb.FDiv(kb.CF1, kb.Sqrt(kb.FAdd(kb.FDiv(tot, kb.U32ToF32(c128)), a.eps)))
 
-	n0 := kb.FMul(kb.FMul(x0, inv), kb.LoadF32(a.wBuf, idx0))
-	n1 := kb.FMul(kb.FMul(x1, inv), kb.LoadF32(a.wBuf, idx1))
-	n2 := kb.FMul(kb.FMul(x2, inv), kb.LoadF32(a.wBuf, idx2))
-	n3 := kb.FMul(kb.FMul(x3, inv), kb.LoadF32(a.wBuf, idx3))
+	w0 := kb.LoadVec2F32(a.wBuf, a.lane)
+	w2 := kb.LoadVec2F32(a.wBuf, kb.IAdd(a.lane, kb.C32))
+	n0 := kb.FMul(kb.FMul(x0, inv), kb.Extract(kb.TF32, w0, 0))
+	n1 := kb.FMul(kb.FMul(x1, inv), kb.Extract(kb.TF32, w0, 1))
+	n2 := kb.FMul(kb.FMul(x2, inv), kb.Extract(kb.TF32, w2, 0))
+	n3 := kb.FMul(kb.FMul(x3, inv), kb.Extract(kb.TF32, w2, 1))
 
-	csBase := kb.IMul(a.pos, c64)
-	c0 := kb.LoadF32(a.cosBuf, kb.IAdd(csBase, idx0))
-	s0 := kb.LoadF32(a.sinBuf, kb.IAdd(csBase, idx0))
-	c1 := kb.LoadF32(a.cosBuf, kb.IAdd(csBase, idx1))
-	s1 := kb.LoadF32(a.sinBuf, kb.IAdd(csBase, idx1))
+	csIdx := kb.IAdd(kb.IMul(a.pos, kb.C32), a.lane)
+	cv := kb.LoadVec2F32(a.cosBuf, csIdx)
+	sv := kb.LoadVec2F32(a.sinBuf, csIdx)
+	c0, c1 := kb.Extract(kb.TF32, cv, 0), kb.Extract(kb.TF32, cv, 1)
+	s0, s1 := kb.Extract(kb.TF32, sv, 0), kb.Extract(kb.TF32, sv, 1)
 
 	r0 := kb.FSub(kb.FMul(n0, c0), kb.FMul(n2, s0))
 	r2 := kb.FMA(n2, c0, kb.FMul(n0, s0))
@@ -76,21 +71,21 @@ func emitHeadNormRoPEStore(kb *KernelBuilder, a qkNormArgs) {
 		kb.StoreU32(a.dstBuf, kb.IAdd(a.dstBase, kb.IAdd(kb.C32, a.lane)), kb.PackHalf2x16(r2, r3))
 		return
 	}
-	kb.StoreF32(a.dstBuf, kb.IAdd(a.dstBase, idx0), r0)
-	kb.StoreF32(a.dstBuf, kb.IAdd(a.dstBase, idx1), r1)
-	kb.StoreF32(a.dstBuf, kb.IAdd(a.dstBase, idx2), r2)
-	kb.StoreF32(a.dstBuf, kb.IAdd(a.dstBase, idx3), r3)
+	r01 := kb.M.NewID()
+	kb.M.Op(OpCompositeConstruct, kb.TVec2F32, r01, r0, r1)
+	r23 := kb.M.NewID()
+	kb.M.Op(OpCompositeConstruct, kb.TVec2F32, r23, r2, r3)
+	kb.StoreVec2F32(a.dstBuf, kb.IAdd(a.dstBase, a.lane), r01)
+	kb.StoreVec2F32(a.dstBuf, kb.IAdd(a.dstBase, kb.IAdd(a.lane, kb.C32)), r23)
 }
 
-func emitStoreVCacheF16(kb *KernelBuilder, qkvF32, vCacheU32, vSrc, dstU32, lane uint32) {
-	base := kb.IAdd(vSrc, kb.Shl(lane, kb.C2))
-	v0 := kb.LoadF32(qkvF32, base)
-	v1 := kb.LoadF32(qkvF32, kb.IAdd(base, kb.C1))
-	v2 := kb.LoadF32(qkvF32, kb.IAdd(base, kb.C2))
-	v3 := kb.LoadF32(qkvF32, kb.IAdd(base, kb.C3))
-	out := kb.IAdd(dstU32, kb.Shl(lane, kb.C1))
-	kb.StoreU32(vCacheU32, out, kb.PackHalf2x16(v0, v1))
-	kb.StoreU32(vCacheU32, kb.IAdd(out, kb.C1), kb.PackHalf2x16(v2, v3))
+func emitStoreVCacheF16(kb *KernelBuilder, qkvV4, vCacheU64, vSrcV4, dstU64, lane uint32) {
+	v := kb.LoadVec4F32(qkvV4, kb.IAdd(vSrcV4, lane))
+	p0 := kb.PackHalf2x16(kb.Extract(kb.TF32, v, 0), kb.Extract(kb.TF32, v, 1))
+	p1 := kb.PackHalf2x16(kb.Extract(kb.TF32, v, 2), kb.Extract(kb.TF32, v, 3))
+	c32U64 := kb.M.ConstantU64(kb.TU64, 32)
+	packed := kb.BitOrU64(kb.U32ToU64(p0), kb.ShlU64(kb.U32ToU64(p1), c32U64))
+	kb.StoreU64(vCacheU64, kb.IAdd(dstU64, lane), packed)
 }
 
 // BuildQKNormRoPEKV applies per-head RMSNorm (head_dim=128) and NeoX RoPE to Q and K,
@@ -105,13 +100,15 @@ func BuildQKNormRoPEKV() []uint32 {
 	kb := NewKernelBuilder(32, types, offsets, true)
 	kb.BeginMain(32)
 
-	qkv := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(0, kb.TU64))
-	qNorm := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(1, kb.TU64))
-	kNorm := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(2, kb.TU64))
-	cosBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(3, kb.TU64))
-	sinBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(4, kb.TU64))
+	qkvAddr := kb.LoadPC(0, kb.TU64)
+	qkvV2 := kb.U64ToBuf(kb.PtrBufVec2F32, qkvAddr)
+	qkvV4 := kb.U64ToBuf(kb.PtrBufVec4F32, qkvAddr)
+	qNormV2 := kb.U64ToBuf(kb.PtrBufVec2F32, kb.LoadPC(1, kb.TU64))
+	kNormV2 := kb.U64ToBuf(kb.PtrBufVec2F32, kb.LoadPC(2, kb.TU64))
+	cosV2 := kb.U64ToBuf(kb.PtrBufVec2F32, kb.LoadPC(3, kb.TU64))
+	sinV2 := kb.U64ToBuf(kb.PtrBufVec2F32, kb.LoadPC(4, kb.TU64))
 	kCacheU32 := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(5, kb.TU64))
-	vCacheU32 := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(6, kb.TU64))
+	vCacheU64 := kb.U64ToBuf(kb.PtrBufU64, kb.LoadPC(6, kb.TU64))
 	meta := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(7, kb.TU64))
 	nHead := kb.LoadPC(8, kb.TU32)
 	nHeadKV := kb.LoadPC(9, kb.TU32)
@@ -121,30 +118,28 @@ func BuildQKNormRoPEKV() []uint32 {
 	kvSlot := kb.UMod(pos, kvCap)
 
 	c64 := kb.M.ConstantU32(kb.TU32, 64)
-	c128 := kb.M.ConstantU32(kb.TU32, 128)
 	wg := kb.WGIdX()
 	lane := kb.SubLane()
 
 	kb.If(kb.ULt(wg, nHead), func() {
-		base := kb.IMul(wg, c128)
+		baseV2 := kb.IMul(wg, c64)
 		emitHeadNormRoPEStore(kb, qkNormArgs{
-			srcBuf: qkv, wBuf: qNorm, cosBuf: cosBuf, sinBuf: sinBuf, dstBuf: qkv,
-			srcBase: base, dstBase: base, pos: pos, eps: eps, lane: lane,
+			srcBuf: qkvV2, wBuf: qNormV2, cosBuf: cosV2, sinBuf: sinV2, dstBuf: qkvV2,
+			srcBase: baseV2, dstBase: baseV2, pos: pos, eps: eps, lane: lane,
 		})
 	})
 	kb.If(kb.UGe(wg, nHead), func() {
 		hk := kb.ISub(wg, nHead)
-		qDim := kb.IMul(nHead, c128)
-		kvDim := kb.IMul(nHeadKV, c128)
-		kvU32Dim := kb.IMul(nHeadKV, c64)
-		kSrc := kb.IAdd(qDim, kb.IMul(hk, c128))
-		vSrc := kb.IAdd(kSrc, kvDim)
-		dstU32 := kb.IAdd(kb.IMul(kvSlot, kvU32Dim), kb.IMul(hk, c64))
+		qV2Dim := kb.IMul(nHead, c64)
+		kvV2Dim := kb.IMul(nHeadKV, c64)
+		kSrcV2 := kb.IAdd(qV2Dim, kb.IMul(hk, c64))
+		vSrcV4 := kb.Shr(kb.IAdd(kSrcV2, kvV2Dim), kb.C1)
+		dstU32 := kb.IAdd(kb.IMul(kvSlot, kvV2Dim), kb.IMul(hk, c64))
 		emitHeadNormRoPEStore(kb, qkNormArgs{
-			srcBuf: qkv, wBuf: kNorm, cosBuf: cosBuf, sinBuf: sinBuf, dstBuf: kCacheU32,
-			srcBase: kSrc, dstBase: dstU32, pos: pos, eps: eps, lane: lane, dstF16: true,
+			srcBuf: qkvV2, wBuf: kNormV2, cosBuf: cosV2, sinBuf: sinV2, dstBuf: kCacheU32,
+			srcBase: kSrcV2, dstBase: dstU32, pos: pos, eps: eps, lane: lane, dstF16: true,
 		})
-		emitStoreVCacheF16(kb, qkv, vCacheU32, vSrc, dstU32, lane)
+		emitStoreVCacheF16(kb, qkvV4, vCacheU64, vSrcV4, kb.Shr(dstU32, kb.C1), lane)
 	})
 	return kb.EndMain()
 }
@@ -200,22 +195,25 @@ type attnCtx struct {
 func emitAttnMergeWavesN(kb *KernelBuilder, sm attnSMEM, outBuf, outV4Base, lane uint32, nWaves uint32) {
 	cNegInf := kb.M.ConstantF32(kb.TF32, -3.4028234e+38)
 	c128 := kb.M.ConstantU32(kb.TU32, 128)
+	cNWaves := kb.M.ConstantU32(kb.TU32, nWaves)
+
+	isAct := kb.ULt(lane, cNWaves)
+	laneSafe := kb.Select(kb.TU32, isAct, lane, kb.C0)
+	lMine := kb.Select(kb.TF32, isAct, kb.LoadSharedF32(sm.smL, sm.pL, laneSafe), kb.CF0)
+	mMine := kb.Select(kb.TF32, isAct, kb.LoadSharedF32(sm.smM, sm.pM, laneSafe), cNegInf)
+	hasVal := kb.FGt(lMine, kb.CF0)
+	mMax := kb.SubgroupFMax(kb.Select(kb.TF32, hasVal, mMine, cNegInf))
+	scMine := kb.Select(kb.TF32, hasVal, kb.Exp(kb.FSub(mMine, mMax)), kb.CF0)
+	lSum := kb.SubgroupFAdd(kb.FMul(lMine, scMine))
+	kb.If(isAct, func() {
+		kb.StoreSharedF32(sm.smL, sm.pL, lane, scMine)
+	})
+	kb.SubgroupBarrier()
+
 	o0 := kb.DeclareLocal(kb.TF32)
 	o1 := kb.DeclareLocal(kb.TF32)
 	o2 := kb.DeclareLocal(kb.TF32)
 	o3 := kb.DeclareLocal(kb.TF32)
-	lSum := kb.DeclareLocal(kb.TF32)
-	mMax := kb.DeclareLocal(kb.TF32)
-	kb.StoreLocal(mMax, cNegInf)
-	for w := range nWaves {
-		cw := kb.M.ConstantU32(kb.TU32, w)
-		lw := kb.LoadSharedF32(sm.smL, sm.pL, cw)
-		mw := kb.LoadSharedF32(sm.smM, sm.pM, cw)
-		curM := kb.LoadLocal(kb.TF32, mMax)
-		kb.StoreLocal(mMax, kb.Select(kb.TF32, kb.FGt(lw, kb.CF0), kb.FMax(curM, mw), curM))
-	}
-	gm := kb.LoadLocal(kb.TF32, mMax)
-	kb.StoreLocal(lSum, kb.CF0)
 	kb.StoreLocal(o0, kb.CF0)
 	kb.StoreLocal(o1, kb.CF0)
 	kb.StoreLocal(o2, kb.CF0)
@@ -223,19 +221,14 @@ func emitAttnMergeWavesN(kb *KernelBuilder, sm attnSMEM, outBuf, outV4Base, lane
 	lBase := kb.Shl(lane, kb.C2)
 	for w := range nWaves {
 		cw := kb.M.ConstantU32(kb.TU32, w)
-		lw := kb.LoadSharedF32(sm.smL, sm.pL, cw)
-		mw := kb.LoadSharedF32(sm.smM, sm.pM, cw)
-		kb.If(kb.FGt(lw, kb.CF0), func() {
-			sc := kb.Exp(kb.FSub(mw, gm))
-			kb.StoreLocal(lSum, kb.FMA(lw, sc, kb.LoadLocal(kb.TF32, lSum)))
-			wb := kb.IAdd(kb.IMul(cw, c128), lBase)
-			kb.StoreLocal(o0, kb.FMA(kb.LoadSharedF32(sm.smO, sm.pO, wb), sc, kb.LoadLocal(kb.TF32, o0)))
-			kb.StoreLocal(o1, kb.FMA(kb.LoadSharedF32(sm.smO, sm.pO, kb.IAdd(wb, kb.C1)), sc, kb.LoadLocal(kb.TF32, o1)))
-			kb.StoreLocal(o2, kb.FMA(kb.LoadSharedF32(sm.smO, sm.pO, kb.IAdd(wb, kb.C2)), sc, kb.LoadLocal(kb.TF32, o2)))
-			kb.StoreLocal(o3, kb.FMA(kb.LoadSharedF32(sm.smO, sm.pO, kb.IAdd(wb, kb.C3)), sc, kb.LoadLocal(kb.TF32, o3)))
-		})
+		sc := kb.LoadSharedF32(sm.smL, sm.pL, cw)
+		wb := kb.IAdd(kb.IMul(cw, c128), lBase)
+		kb.StoreLocal(o0, kb.FMA(kb.LoadSharedF32(sm.smO, sm.pO, wb), sc, kb.LoadLocal(kb.TF32, o0)))
+		kb.StoreLocal(o1, kb.FMA(kb.LoadSharedF32(sm.smO, sm.pO, kb.IAdd(wb, kb.C1)), sc, kb.LoadLocal(kb.TF32, o1)))
+		kb.StoreLocal(o2, kb.FMA(kb.LoadSharedF32(sm.smO, sm.pO, kb.IAdd(wb, kb.C2)), sc, kb.LoadLocal(kb.TF32, o2)))
+		kb.StoreLocal(o3, kb.FMA(kb.LoadSharedF32(sm.smO, sm.pO, kb.IAdd(wb, kb.C3)), sc, kb.LoadLocal(kb.TF32, o3)))
 	}
-	inv := kb.FDiv(kb.CF1, kb.LoadLocal(kb.TF32, lSum))
+	inv := kb.FDiv(kb.CF1, lSum)
 	vOut := kb.M.NewID()
 	kb.M.Op(OpCompositeConstruct, kb.TVec4F32, vOut,
 		kb.FMul(kb.LoadLocal(kb.TF32, o0), inv),

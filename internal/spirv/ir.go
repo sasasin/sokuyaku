@@ -120,6 +120,7 @@ type KernelBuilder struct {
 
 	// BDA runtime-array buffer pointer types
 	PtrBufF32, PtrF32         uint32
+	PtrBufVec2F32, PtrVec2F32 uint32
 	PtrBufVec4F32, PtrVec4F32 uint32
 	PtrBufU32, PtrU32         uint32
 	PtrBufVec4U32, PtrVec4U32 uint32
@@ -198,6 +199,7 @@ func NewKernelBuilder(localX uint32, pcFieldTypes []uint32, pcOffsets []uint32, 
 		return m.TypePointer(StoragePhysicalStorageBuffer, st), m.TypePointer(StoragePhysicalStorageBuffer, elemT)
 	}
 	kb.PtrBufF32, kb.PtrF32 = makeBDA(kb.TF32, 4)
+	kb.PtrBufVec2F32, kb.PtrVec2F32 = makeBDA(kb.TVec2F32, 8)
 	kb.PtrBufVec4F32, kb.PtrVec4F32 = makeBDA(kb.TVec4F32, 16)
 	kb.PtrBufU32, kb.PtrU32 = makeBDA(kb.TU32, 4)
 	kb.PtrBufVec4U32, kb.PtrVec4U32 = makeBDA(kb.TVec4U32, 16)
@@ -321,6 +323,20 @@ func (kb *KernelBuilder) WGIdZ() uint32 {
 	r := kb.M.NewID()
 	kb.M.Op(OpCompositeExtract, kb.TU32, r, v, 2)
 	return r
+}
+
+func (kb *KernelBuilder) LoadVec2F32(bufV2, idx uint32) uint32 {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, kb.PtrVec2F32, p, bufV2, kb.C0, idx)
+	v := kb.M.NewID()
+	kb.M.Op(OpLoad, kb.TVec2F32, v, p, MemAccessAligned|MemAccessNonPrivatePointer, 8)
+	return v
+}
+
+func (kb *KernelBuilder) StoreVec2F32(bufV2, idx, val uint32) {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, kb.PtrVec2F32, p, bufV2, kb.C0, idx)
+	kb.M.Op(OpStore, p, val, MemAccessAligned|MemAccessNonPrivatePointer, 8)
 }
 
 func (kb *KernelBuilder) LoadVec4F32(bufV4, idx uint32) uint32 {
@@ -511,6 +527,9 @@ func (kb *KernelBuilder) ShrU64(a, b uint32) uint32 {
 }
 func (kb *KernelBuilder) BitAnd(a, b uint32) uint32 { return kb.BinOp(OpBitwiseAnd, kb.TU32, a, b) }
 func (kb *KernelBuilder) BitOr(a, b uint32) uint32  { return kb.BinOp(OpBitwiseOr, kb.TU32, a, b) }
+func (kb *KernelBuilder) BitOrU64(a, b uint32) uint32 {
+	return kb.BinOp(OpBitwiseOr, kb.TU64, a, b)
+}
 
 func (kb *KernelBuilder) U32BitsToF32(a uint32) uint32 {
 	r := kb.M.NewID()
