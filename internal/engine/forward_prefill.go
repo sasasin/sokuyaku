@@ -85,7 +85,7 @@ func (e *Engine) recordLayerPrefill(cb *vk.CommandBuffer, lw *gpuLayer, nextNorm
 			AddrMeta: e.scratch.meta, NHead: nHead, NHeadKV: nKV, KVCap: lw.kvCap,
 			KVWindow: lw.kvWindow, SlotStride: slotStride, AttnScale: sc,
 		}
-		e.ctx.CmdBindDispatch(cb, e.pipes.attentionGQABatch, unsafe.Pointer(&attnPC), uint32(unsafe.Sizeof(attnPC)), [3]uint32{nHead, batchT, 1})
+		e.ctx.CmdBindDispatch(cb, e.pipes.attentionGQABatch, unsafe.Pointer(&attnPC), uint32(unsafe.Sizeof(attnPC)), [3]uint32{attnGroupedGridX(nHead, nKV), batchT, 1})
 	}
 	e.ctx.CmdBarrierCompute(cb)
 

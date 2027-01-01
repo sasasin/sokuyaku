@@ -10,7 +10,7 @@ var spirvParityGolden = map[string]string{
 	"argmax_stage2":               "8bc61fea1530518fc22e2a323b0017582e2d0997b96adc0e1db439fab0728280",
 	"argmax_stage2_batch":         "2af6bcb0ef390ce78b5035c9ae1ce7e8d11e33b985a91650ba0109138ac87e57",
 	"attention_gqa":               "77cae9b4b9d7805ab1d21a9b8483fb63e44a6de41d7a3193d0dbbe3510431728",
-	"attention_gqa_batch":         "e9fb90e782ce33fd149dc7b696c7ab2c0742d28fd16e58c044c8dc2ed05aa6a2",
+	"attention_gqa_batch":         "c63bad2989c0cb96573c4ef6b9b05190d6b928d33dd6fa15a6e9be3fb2dedbae",
 	"coop_matmul_q4k":             "98189207b82cc6eb379b838e91cadb0c82281a25754287d22bbce450445747fc",
 	"coop_matmul_q4k_128x128":     "eaf5cf140e3864ead710cef75c9602bff09808421d1ac52f4a2c7f7ec63838ea",
 	"coop_matmul_q6k":             "5d22816696e38a0762cb9571c50add636dcac577540303b18c3484021d9927a9",
