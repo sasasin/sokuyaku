@@ -14,7 +14,7 @@ import (
 )
 
 // MaxBatchLimit is the maximum concurrent slot count supported by batched GPU kernels.
-const MaxBatchLimit = 16
+const MaxBatchLimit = 64
 
 // MaxVerifyLimit is the maximum batch width supported by strict FP32 batched verification kernels.
 const MaxVerifyLimit = 8
@@ -38,26 +38,27 @@ type Options struct {
 }
 
 type scratchBuffers struct {
-	buf       *vk.Buffer
-	h         uint64
-	normed    uint64
-	qkv       uint64
-	attnOut   uint64
-	projOut   uint64
-	ffnGU     uint64
-	ffnAct    uint64
-	logits    uint64
-	stage1Val uint64
-	stage1Idx uint64
-	argmaxOut uint64
-	meta      uint64
-	hostMeta  *vk.Buffer
-	metaPtr   []uint32
-	hostOut   *vk.Buffer
-	hostTok   *uint32
-	hostToks  []uint32
-	hostLogit *vk.Buffer
-	logitsPtr []float32
+	buf          *vk.Buffer
+	h            uint64
+	normed       uint64
+	qkv          uint64
+	attnOut      uint64
+	projOut      uint64
+	ffnGU        uint64
+	ffnAct       uint64
+	logits       uint64
+	stage1Val    uint64
+	stage1Idx    uint64
+	argmaxOut    uint64
+	meta         uint64
+	hostMeta     *vk.Buffer
+	metaPtr      []uint32
+	hostOut      *vk.Buffer
+	hostTok      *uint32
+	hostToks     []uint32
+	hostLogit    *vk.Buffer
+	hostLogitCap uint32
+	logitsPtr    []float32
 }
 
 // Engine executes single-stream or batched (B=1..MaxBatch) PLaMo-3 Q4_K_M inference on Vulkan.
@@ -72,7 +73,7 @@ type Engine struct {
 	pool          *vk.CommandPool
 	cb            *vk.CommandBuffer
 	decodeCB      *vk.CommandBuffer
-	decodeBatchCB [MaxBatchLimit + 1]*vk.CommandBuffer
+	decodeBatchCB []*vk.CommandBuffer
 	verifyBatchCB [maxFP32Batch + 1]*vk.CommandBuffer
 	weights       *vk.Buffer
 	kvBuf         *vk.Buffer
@@ -153,22 +154,6 @@ func allocScratch(ctx *vk.Context, cfg gguf.PLaMo3Config, maxBatch int) (scratch
 		ctx.DestroyBuffer(buf)
 		return s, err
 	}
-	hostLogit, err := ctx.CreateBuffer(b*vocab*4, vk.BufUsageTransferDst, vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
-	if err != nil {
-		ctx.DestroyBuffer(hostOut)
-		ctx.DestroyBuffer(hostMeta)
-		ctx.DestroyBuffer(buf)
-		return s, fmt.Errorf("alloc host logits staging: %w", err)
-	}
-	lp, err := ctx.MapBuffer(hostLogit)
-	if err != nil {
-		ctx.DestroyBuffer(hostLogit)
-		ctx.DestroyBuffer(hostOut)
-		ctx.DestroyBuffer(hostMeta)
-		ctx.DestroyBuffer(buf)
-		return s, err
-	}
-
 	s = scratchBuffers{
 		buf: buf, h: buf.BDA + hOff, normed: buf.BDA + nOff, qkv: buf.BDA + qkvOff,
 		attnOut: buf.BDA + aoOff, projOut: buf.BDA + poOff, ffnGU: buf.BDA + guOff,
@@ -176,9 +161,35 @@ func allocScratch(ctx *vk.Context, cfg gguf.PLaMo3Config, maxBatch int) (scratch
 		stage1Val: buf.BDA + s1vOff, stage1Idx: buf.BDA + s1iOff, argmaxOut: buf.BDA + outOff,
 		meta: buf.BDA + metaOff, hostMeta: hostMeta, metaPtr: unsafe.Slice((*uint32)(mp), int(wb*4)),
 		hostOut: hostOut, hostTok: (*uint32)(hp), hostToks: unsafe.Slice((*uint32)(hp), maxBatch),
-		hostLogit: hostLogit, logitsPtr: unsafe.Slice((*float32)(lp), int(b*vocab)),
 	}
 	return s, nil
+}
+
+func (e *Engine) ensureHostLogit(rows uint32) error {
+	if rows == 0 || e.scratch.hostLogitCap >= rows {
+		return nil
+	}
+	if e.scratch.hostLogit != nil {
+		e.ctx.DestroyBuffer(e.scratch.hostLogit)
+		e.scratch.hostLogit = nil
+		e.scratch.logitsPtr = nil
+		e.scratch.hostLogitCap = 0
+	}
+	vocab := uint64(e.Config.VocabSize)
+	sz := uint64(rows) * vocab * 4
+	buf, err := e.ctx.CreateBuffer(sz, vk.BufUsageTransferDst, vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+	if err != nil {
+		return fmt.Errorf("alloc host logits staging (%d bytes): %w", sz, err)
+	}
+	lp, err := e.ctx.MapBuffer(buf)
+	if err != nil {
+		e.ctx.DestroyBuffer(buf)
+		return err
+	}
+	e.scratch.hostLogit = buf
+	e.scratch.logitsPtr = unsafe.Slice((*float32)(lp), int(uint64(rows)*vocab))
+	e.scratch.hostLogitCap = rows
+	return nil
 }
 
 // LoadTokenizer reads and builds the GGUF tokenizer without mmap or GPU initialization.
@@ -216,7 +227,13 @@ func LoadModel(opts Options) (*Engine, error) {
 	if maxVerify > maxFP32Batch {
 		return nil, fmt.Errorf("max verify %d exceeds limit %d", maxVerify, maxFP32Batch)
 	}
-	e := &Engine{MaxCtx: opts.MaxContext, MaxBatch: maxBatch, MaxVerify: maxVerify, Tokenizer: opts.Tokenizer}
+	e := &Engine{
+		MaxCtx:        opts.MaxContext,
+		MaxBatch:      maxBatch,
+		MaxVerify:     maxVerify,
+		Tokenizer:     opts.Tokenizer,
+		decodeBatchCB: make([]*vk.CommandBuffer, maxBatch+1),
+	}
 	e.loadProf.EffectiveCtx = opts.MaxContext
 	t0 := time.Now()
 	gf, err := gguf.Open(opts.ModelPath, gguf.OpenOptions{Mmap: true})
@@ -308,6 +325,9 @@ func (e *Engine) initLoadGPU(opts Options, gf *gguf.File) error {
 	}
 	if e.MaxBatch > maxFP32Batch && (e.pipes.coopMMVQQ4K == nil || e.pipes.coopMMVQQ6K == nil) {
 		return fmt.Errorf("max batch %d requires cooperative matrix MMVQ pipelines", e.MaxBatch)
+	}
+	if e.MaxBatch > 16 && (e.pipes.coopMatMulQ4K == nil || e.pipes.coopMatMulQ6K == nil) {
+		return fmt.Errorf("max batch %d requires cooperative matrix GEMM pipelines", e.MaxBatch)
 	}
 	e.loadProf.PipelineBuildMS = float64(time.Since(tPipe).Microseconds()) / 1000.0
 

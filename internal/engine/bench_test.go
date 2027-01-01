@@ -95,7 +95,7 @@ func runModelBench(t *testing.T, size string, b8MaxToks int) {
 	if err != nil {
 		t.Skipf("%s model not cached: %v", size, err)
 	}
-	eng, err := LoadModel(Options{ModelPath: modelPath, MaxContext: 4096, MaxBatch: MaxBatchLimit})
+	eng, err := LoadModel(Options{ModelPath: modelPath, MaxContext: 4096, MaxBatch: 16})
 	if err != nil {
 		t.Fatalf("LoadModel(%s): %v", size, err)
 	}

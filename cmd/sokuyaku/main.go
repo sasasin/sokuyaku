@@ -58,7 +58,7 @@ func printUsage() {
   --format FMT             出力形式: same（既定、PDF は markdown）| markdown
   -o, --output PATH        翻訳結果の出力先ファイルパス（省略時は標準出力）
   --max-tokens N           最大生成トークン数（既定: 2048）
-  --max-batch N            ドキュメント翻訳・serve の最大並列バッチ数: 1..16（既定: 8）
+  --max-batch N            ドキュメント翻訳・serve の最大並列バッチ数: 1..64（既定: 8）
   --listen ADDR            serve の待受アドレス（既定: 127.0.0.1:8080）
   --ctx N                  最大コンテキスト長（既定: 16384）
   --profile                実行後にステージ別プロファイルを標準エラーへ出力する

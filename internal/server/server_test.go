@@ -173,7 +173,7 @@ func TestSakuttoProtocolE2EWithVulkan08B(t *testing.T) {
 	if err != nil {
 		t.Skipf("0.8b model not cached: %v", err)
 	}
-	eng, err := engine.LoadModel(engine.Options{ModelPath: modelPath, MaxContext: 2048, MaxBatch: engine.MaxBatchLimit})
+	eng, err := engine.LoadModel(engine.Options{ModelPath: modelPath, MaxContext: 2048, MaxBatch: 16})
 	if err != nil {
 		t.Fatalf("LoadModel: %v", err)
 	}
@@ -384,7 +384,7 @@ func TestServer16ConcurrentSSE08B(t *testing.T) {
 	if err != nil {
 		t.Skipf("0.8b model not cached: %v", err)
 	}
-	eng, err := engine.LoadModel(engine.Options{ModelPath: modelPath, MaxContext: 2048, MaxBatch: engine.MaxBatchLimit})
+	eng, err := engine.LoadModel(engine.Options{ModelPath: modelPath, MaxContext: 2048, MaxBatch: 16})
 	if err != nil {
 		t.Fatalf("LoadModel: %v", err)
 	}

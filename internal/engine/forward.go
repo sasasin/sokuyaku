@@ -186,6 +186,11 @@ func (e *Engine) ForwardStepEx(tok int32, pos int, wantLogits bool, needArgmax b
 		return int32(*e.scratch.hostTok), nil
 	}
 
+	if wantLogits {
+		if err := e.ensureHostLogit(1); err != nil {
+			return 0, err
+		}
+	}
 	cb := e.cb
 	if err := e.ctx.BeginCmd(cb, vk.CmdUsageOneTime); err != nil {
 		return 0, err

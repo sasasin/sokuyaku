@@ -48,8 +48,13 @@ func (e *Engine) useCoopMMVQ(batch uint32) bool {
 }
 
 func (e *Engine) recordMatVecBatch(cb *vk.CommandBuffer, w gpuTensor, xBDA, yBDA uint64, batch uint32, allowCoop bool) error {
-	if allowCoop && e.useCoopMMVQ(batch) {
-		return e.recordCoopMMVQ(cb, w, xBDA, yBDA, batch)
+	if allowCoop {
+		if batch > 16 {
+			return e.recordCoopMatMul(cb, w, xBDA, yBDA, batch)
+		}
+		if e.useCoopMMVQ(batch) {
+			return e.recordCoopMMVQ(cb, w, xBDA, yBDA, batch)
+		}
 	}
 	if batch > maxFP32Batch {
 		return fmt.Errorf("FP32 batched matvec batch %d exceeds limit %d", batch, maxFP32Batch)
@@ -124,7 +129,7 @@ func (e *Engine) recordLayerBatch(cb *vk.CommandBuffer, lw *gpuLayer, nextNorm u
 		pc := spirv.CoopMatMulPC{AddrW: lw.ffnUp.bda, AddrX: e.scratch.normed, AddrY: e.scratch.ffnAct, Rows: dFF, Cols: lw.ffnUp.cols, BatchT: batch}
 		e.ctx.CmdBindDispatch(cb, e.pipes.coopMMVQGateUpSwiGLUQ4K, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), [3]uint32{(dFF + 63) / 64, 1, 1})
 		e.ctx.CmdBarrierCompute(cb)
-	case !useCoop && lw.ffnUp.typ == gguf.TypeQ4_K:
+	case !useCoop && batch <= maxFP32Batch && lw.ffnUp.typ == gguf.TypeQ4_K:
 		guPC := spirv.GateUpSwiGLUQ4KBatchPC{
 			AddrW: lw.ffnUp.bda, AddrX: e.scratch.normed, AddrOut: e.scratch.ffnAct,
 			DFF: dFF, Cols: lw.ffnUp.cols, Batch: batch,
@@ -254,7 +259,7 @@ func (e *Engine) recordBatchGraph(cb *vk.CommandBuffer, batch uint32, wantLogits
 }
 
 func (e *Engine) getOrRecordBatchCB(batch uint32, allowCoop bool) (*vk.CommandBuffer, error) {
-	cache := e.decodeBatchCB[:]
+	cache := e.decodeBatchCB
 	if !allowCoop {
 		if batch > maxFP32Batch {
 			return nil, fmt.Errorf("FP32 verify batch %d exceeds limit %d", batch, maxFP32Batch)
@@ -315,6 +320,11 @@ func (e *Engine) executeBatchStep(items []BatchItem, wantLogits, needArgmax, all
 		return out, nil
 	}
 
+	if wantLogits {
+		if err := e.ensureHostLogit(batch); err != nil {
+			return nil, err
+		}
+	}
 	cb := e.cb
 	if err := e.ctx.BeginCmd(cb, vk.CmdUsageOneTime); err != nil {
 		return nil, err
