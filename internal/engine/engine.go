@@ -17,7 +17,7 @@ import (
 const MaxBatchLimit = 8
 
 // prefillMaxT is the maximum prompt chunk size processed in a single CoopMat prefill command buffer.
-const prefillMaxT = 64
+const prefillMaxT = 512
 
 // Options configures loading a PLaMo 3 Translate model on Vulkan.
 type Options struct {
