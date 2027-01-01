@@ -4,6 +4,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"unsafe"
 )
 
 func TestResolveDeviceIndex(t *testing.T) {
@@ -142,5 +143,131 @@ func TestInitAndLimits(t *testing.T) {
 			ComponentTypeName(p.AType), ComponentTypeName(p.BType),
 			ComponentTypeName(p.CType), ComponentTypeName(p.ResultType),
 			p.SaturatingAccumulation, ScopeName(p.Scope))
+	}
+}
+
+func TestSubmitAsyncAndWaitTimeline(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU test in -short mode")
+	}
+	ctx, err := NewContext()
+	if err != nil {
+		t.Fatalf("NewContext failed: %v", err)
+	}
+	defer ctx.Close()
+
+	if err := ctx.WaitTimeline(0, 0); err != nil {
+		t.Fatalf("WaitTimeline(0, 0) failed: %v", err)
+	}
+	pool, err := ctx.CreateCommandPool()
+	if err != nil {
+		t.Fatalf("CreateCommandPool: %v", err)
+	}
+	defer ctx.DestroyCommandPool(pool)
+
+	cb0, err := ctx.AllocCommandBuffer(pool)
+	if err != nil {
+		t.Fatalf("AllocCommandBuffer cb0: %v", err)
+	}
+	cb1, err := ctx.AllocCommandBuffer(pool)
+	if err != nil {
+		t.Fatalf("AllocCommandBuffer cb1: %v", err)
+	}
+
+	const chunk = 1 << 20
+	stg0, err := ctx.CreateBuffer(chunk, BufUsageTransferSrc, MemPropHostVisible|MemPropHostCoherent, 0)
+	if err != nil {
+		t.Fatalf("CreateBuffer stg0: %v", err)
+	}
+	defer ctx.DestroyBuffer(stg0)
+	stg1, err := ctx.CreateBuffer(chunk, BufUsageTransferSrc, MemPropHostVisible|MemPropHostCoherent, 0)
+	if err != nil {
+		t.Fatalf("CreateBuffer stg1: %v", err)
+	}
+	defer ctx.DestroyBuffer(stg1)
+	dev, err := ctx.CreateBuffer(2*chunk, BufUsageTransferDst|BufUsageTransferSrc, MemPropDeviceLocal, 0)
+	if err != nil {
+		t.Fatalf("CreateBuffer dev: %v", err)
+	}
+	defer ctx.DestroyBuffer(dev)
+	rb, err := ctx.CreateBuffer(2*chunk, BufUsageTransferDst, MemPropHostVisible|MemPropHostCoherent, 0)
+	if err != nil {
+		t.Fatalf("CreateBuffer rb: %v", err)
+	}
+	defer ctx.DestroyBuffer(rb)
+
+	p0, err := ctx.MapBuffer(stg0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p1, err := ctx.MapBuffer(stg1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prb, err := ctx.MapBuffer(rb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b0 := unsafe.Slice((*byte)(p0), chunk)
+	b1 := unsafe.Slice((*byte)(p1), chunk)
+	brb := unsafe.Slice((*byte)(prb), 2*chunk)
+
+	for i := range b0 {
+		b0[i] = 0xA5
+	}
+	if err := ctx.BeginCmd(cb0, CmdUsageOneTime); err != nil {
+		t.Fatal(err)
+	}
+	ctx.CmdCopyBuffer(cb0, stg0, 0, dev, 0, chunk)
+	if err := ctx.EndCmd(cb0); err != nil {
+		t.Fatal(err)
+	}
+	v0, err := ctx.SubmitAsync(0, cb0)
+	if err != nil {
+		t.Fatalf("SubmitAsync cb0: %v", err)
+	}
+
+	for i := range b1 {
+		b1[i] = 0x5A
+	}
+	if err := ctx.BeginCmd(cb1, CmdUsageOneTime); err != nil {
+		t.Fatal(err)
+	}
+	ctx.CmdCopyBuffer(cb1, stg1, 0, dev, chunk, chunk)
+	if err := ctx.EndCmd(cb1); err != nil {
+		t.Fatal(err)
+	}
+	v1, err := ctx.SubmitAsync(0, cb1)
+	if err != nil {
+		t.Fatalf("SubmitAsync cb1: %v", err)
+	}
+	if v0 == 0 || v1 <= v0 {
+		t.Fatalf("expected strictly increasing timeline values, got v0=%d v1=%d", v0, v1)
+	}
+
+	if err := ctx.WaitTimeline(0, v0); err != nil {
+		t.Fatalf("WaitTimeline v0: %v", err)
+	}
+	if err := ctx.WaitTimeline(0, v1); err != nil {
+		t.Fatalf("WaitTimeline v1: %v", err)
+	}
+
+	if err := ctx.BeginCmd(cb0, CmdUsageOneTime); err != nil {
+		t.Fatal(err)
+	}
+	ctx.CmdCopyBuffer(cb0, dev, 0, rb, 0, 2*chunk)
+	if err := ctx.EndCmd(cb0); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctx.SubmitAndWait(0, cb0); err != nil {
+		t.Fatalf("readback SubmitAndWait: %v", err)
+	}
+	for i := range chunk {
+		if brb[i] != 0xA5 {
+			t.Fatalf("offset %d = 0x%02X, want 0xA5", i, brb[i])
+		}
+		if brb[chunk+i] != 0x5A {
+			t.Fatalf("offset %d = 0x%02X, want 0x5A", chunk+i, brb[chunk+i])
+		}
 	}
 }

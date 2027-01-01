@@ -157,6 +157,8 @@ void     soku_vk_cmd_copy_buffer(soku_vk_ctx* ctx, VkCommandBuffer cb, VkBuffer 
 void     soku_vk_cmd_reset_queries(soku_vk_ctx* ctx, VkCommandBuffer cb, VkQueryPool qp, uint32_t first, uint32_t count);
 void     soku_vk_cmd_write_timestamp(soku_vk_ctx* ctx, VkCommandBuffer cb, VkFlags64 stage, VkQueryPool qp, uint32_t query);
 
+VkResult soku_vk_submit_async(soku_vk_ctx* ctx, uint32_t queue_idx, VkCommandBuffer cb, uint64_t* out_signal_val);
+VkResult soku_vk_wait_timeline(soku_vk_ctx* ctx, uint32_t queue_idx, uint64_t val);
 VkResult soku_vk_submit_and_wait(soku_vk_ctx* ctx, uint32_t queue_idx, VkCommandBuffer cb);
 
 VkResult soku_vk_create_timestamp_pool(soku_vk_ctx* ctx, uint32_t count, VkQueryPool* out_qp);
