@@ -24,13 +24,12 @@ var heavyQualifiedCalls = map[string]bool{
 	"vk.NewContextWithGPU": true,
 	"engine.NewPipelines":  true,
 	"engine.LoadModel":     true,
-	"gguf.Open":            true,
+	"modelpath.Resolve":    true,
 }
 
 var heavyPkgLocalCalls = map[string]map[string]bool{
 	"vk":     {"NewContext": true, "NewContextWithGPU": true},
 	"engine": {"NewPipelines": true, "LoadModel": true},
-	"gguf":   {"Open": true},
 }
 
 type testFuncInfo struct {

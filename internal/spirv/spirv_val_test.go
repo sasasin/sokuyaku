@@ -1,0 +1,52 @@
+package spirv
+
+import (
+	"encoding/binary"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+)
+
+type prodKernelCase struct {
+	name   string
+	build  func() []uint32
+	sample any
+}
+
+func allProdKernelCases() []prodKernelCase {
+	return []prodKernelCase{
+		{"copy_f32", BuildCopyF32, CopyF32PC{}},
+	}
+}
+
+func TestAllKernelsPassSpirvVal(t *testing.T) {
+	spirvVal, err := exec.LookPath("spirv-val")
+	if err != nil {
+		t.Skip("spirv-val not installed")
+	}
+
+	tmpDir := t.TempDir()
+	for _, tc := range allProdKernelCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			words := tc.build()
+			buf := make([]byte, len(words)*4)
+			for i, w := range words {
+				binary.LittleEndian.PutUint32(buf[i*4:i*4+4], w)
+			}
+			spvPath := filepath.Join(tmpDir, tc.name+".spv")
+			if err := os.WriteFile(spvPath, buf, 0o600); err != nil {
+				t.Fatalf("write %s: %v", spvPath, err)
+			}
+			cmd := exec.CommandContext(t.Context(), spirvVal,
+				"--relax-block-layout",
+				"--workgroup-scalar-block-layout",
+				"--target-env", "vulkan1.4",
+				spvPath,
+			)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("spirv-val failed for %s: %v\n%s", tc.name, err, string(out))
+			}
+		})
+	}
+}

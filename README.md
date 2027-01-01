@@ -48,12 +48,30 @@ uvx hf download pfnet/plamo-3-translate-8b-GGUF plamo-3-translate-8b-Q4_K_M.gguf
 ## 使い方
 
 ```bash
-# バージョン表示
-sokuyaku --version
+# 環境診断（Vulkan デバイス・Compute POST・モデル自動探索の確認）
+sokuyaku doctor
 
-# ヘルプ表示
+# 環境指紋を記録しつつ診断
+sokuyaku doctor --record-env
+
+# モデル・GPU の明示指定
+sokuyaku doctor --model 0.8b --model-dir ./models --gpu 0
+sokuyaku doctor --model-path ./plamo-3-translate-0.8b-Q4_K_M.gguf
+
+# バージョン・ヘルプ表示
+sokuyaku --version
 sokuyaku --help
 ```
+
+### 主なオプション
+
+- `--model`: 使用するモデルサイズ（`0.8b` 既定 / `2b` / `8b`）
+- `--model-dir`: GGUF モデル探索ディレクトリ
+- `--model-path`: GGUF モデルファイルを直接指定
+- `--gpu`: 使用する Vulkan GPU（デバイス番号または名称の部分一致）
+- `--record-env`: `doctor` 実行時に環境指紋を `verifylogs/last_verified_env.json` に記録
+- `--version`: バージョン表示
+- `-h`, `--help`: ヘルプ表示
 
 ### 環境変数
 
