@@ -13,11 +13,15 @@ import (
 	"github.com/sasasin/sokuyaku/internal/vk"
 )
 
+// MaxBatchLimit is the maximum concurrent slot count supported by batched GPU kernels.
+const MaxBatchLimit = 8
+
 // Options configures loading a PLaMo 3 Translate model on Vulkan.
 type Options struct {
 	ModelPath     string
 	GPUSpec       string
 	MaxContext    int
+	MaxBatch      int
 	EnableGPUProf bool
 }
 
@@ -34,17 +38,22 @@ type scratchBuffers struct {
 	stage1Val uint64
 	stage1Idx uint64
 	argmaxOut uint64
+	meta      uint64
+	hostMeta  *vk.Buffer
+	metaPtr   []uint32
 	hostOut   *vk.Buffer
 	hostTok   *uint32
+	hostToks  []uint32
 	hostLogit *vk.Buffer
 	logitsPtr []float32
 }
 
-// Engine executes single-stream PLaMo-3 Q4_K_M inference on Vulkan.
+// Engine executes single-stream or batched (B=1..MaxBatch) PLaMo-3 Q4_K_M inference on Vulkan.
 type Engine struct {
 	Config    gguf.PLaMo3Config
 	Tokenizer *tokenizer.Tokenizer
 	MaxCtx    int
+	MaxBatch  int
 	ctx       *vk.Context
 	pipes     *Pipelines
 	pool      *vk.CommandPool
@@ -70,7 +79,7 @@ func resolveGPUProfOpt(opt bool) bool {
 	return v == "1" || v == "true" || v == "yes" || v == "on"
 }
 
-func allocScratch(ctx *vk.Context, cfg gguf.PLaMo3Config) (scratchBuffers, error) {
+func allocScratch(ctx *vk.Context, cfg gguf.PLaMo3Config, maxBatch int) (scratchBuffers, error) {
 	var s scratchBuffers
 	var off uint64
 	bump := func(elems uint64) uint64 {
@@ -78,42 +87,58 @@ func allocScratch(ctx *vk.Context, cfg gguf.PLaMo3Config) (scratchBuffers, error
 		off = align256(off + elems*4)
 		return cur
 	}
+	b := uint64(maxBatch)
 	d := uint64(cfg.EmbeddingLength)
 	qDim := uint64(cfg.HeadCount * cfg.KeyLength)
 	kvDim := uint64(cfg.HeadCountKV * cfg.ValueLength)
 	dFF := uint64(cfg.FFNLength)
 	vocab := uint64(cfg.VocabSize)
 
-	hOff := bump(d)
-	nOff := bump(d)
-	qkvOff := bump(qDim + 2*kvDim)
-	aoOff := bump(qDim)
-	poOff := bump(d)
-	guOff := bump(2 * dFF)
-	actOff := bump(dFF)
-	logOff := bump(vocab)
-	s1vOff := bump(256)
-	s1iOff := bump(256)
-	outOff := bump(1)
+	hOff := bump(b * d)
+	nOff := bump(b * d)
+	qkvOff := bump(b * (qDim + 2*kvDim))
+	aoOff := bump(b * qDim)
+	poOff := bump(b * d)
+	guOff := bump(b * 2 * dFF)
+	actOff := bump(b * dFF)
+	logOff := bump(b * vocab)
+	s1vOff := bump(b * 256)
+	s1iOff := bump(b * 256)
+	outOff := bump(b)
+	metaOff := bump(b * 4)
 
-	buf, err := ctx.CreateBuffer(off, vk.BufUsageStorage|vk.BufUsageBDA|vk.BufUsageTransferSrc, vk.MemPropDeviceLocal, 0)
+	buf, err := ctx.CreateBuffer(off, vk.BufUsageStorage|vk.BufUsageBDA|vk.BufUsageTransferSrc|vk.BufUsageTransferDst, vk.MemPropDeviceLocal, 0)
 	if err != nil {
 		return s, fmt.Errorf("alloc scratch (%d bytes): %w", off, err)
 	}
-	hostOut, err := ctx.CreateBuffer(4, vk.BufUsageTransferDst, vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+	hostMeta, err := ctx.CreateBuffer(b*16, vk.BufUsageTransferSrc, vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
 	if err != nil {
+		ctx.DestroyBuffer(buf)
+		return s, fmt.Errorf("alloc host batch meta: %w", err)
+	}
+	mp, err := ctx.MapBuffer(hostMeta)
+	if err != nil {
+		ctx.DestroyBuffer(hostMeta)
+		ctx.DestroyBuffer(buf)
+		return s, err
+	}
+	hostOut, err := ctx.CreateBuffer(b*4, vk.BufUsageTransferDst, vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+	if err != nil {
+		ctx.DestroyBuffer(hostMeta)
 		ctx.DestroyBuffer(buf)
 		return s, fmt.Errorf("alloc host argmax out: %w", err)
 	}
 	hp, err := ctx.MapBuffer(hostOut)
 	if err != nil {
 		ctx.DestroyBuffer(hostOut)
+		ctx.DestroyBuffer(hostMeta)
 		ctx.DestroyBuffer(buf)
 		return s, err
 	}
-	hostLogit, err := ctx.CreateBuffer(vocab*4, vk.BufUsageTransferDst, vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+	hostLogit, err := ctx.CreateBuffer(b*vocab*4, vk.BufUsageTransferDst, vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
 	if err != nil {
 		ctx.DestroyBuffer(hostOut)
+		ctx.DestroyBuffer(hostMeta)
 		ctx.DestroyBuffer(buf)
 		return s, fmt.Errorf("alloc host logits staging: %w", err)
 	}
@@ -121,6 +146,7 @@ func allocScratch(ctx *vk.Context, cfg gguf.PLaMo3Config) (scratchBuffers, error
 	if err != nil {
 		ctx.DestroyBuffer(hostLogit)
 		ctx.DestroyBuffer(hostOut)
+		ctx.DestroyBuffer(hostMeta)
 		ctx.DestroyBuffer(buf)
 		return s, err
 	}
@@ -130,8 +156,9 @@ func allocScratch(ctx *vk.Context, cfg gguf.PLaMo3Config) (scratchBuffers, error
 		attnOut: buf.BDA + aoOff, projOut: buf.BDA + poOff, ffnGU: buf.BDA + guOff,
 		ffnAct: buf.BDA + actOff, logits: buf.BDA + logOff,
 		stage1Val: buf.BDA + s1vOff, stage1Idx: buf.BDA + s1iOff, argmaxOut: buf.BDA + outOff,
-		hostOut: hostOut, hostTok: (*uint32)(hp),
-		hostLogit: hostLogit, logitsPtr: unsafe.Slice((*float32)(lp), int(vocab)),
+		meta: buf.BDA + metaOff, hostMeta: hostMeta, metaPtr: unsafe.Slice((*uint32)(mp), maxBatch*4),
+		hostOut: hostOut, hostTok: (*uint32)(hp), hostToks: unsafe.Slice((*uint32)(hp), maxBatch),
+		hostLogit: hostLogit, logitsPtr: unsafe.Slice((*float32)(lp), int(b*vocab)),
 	}
 	return s, nil
 }
@@ -141,7 +168,14 @@ func LoadModel(opts Options) (*Engine, error) {
 	if opts.MaxContext <= 0 {
 		opts.MaxContext = 16384
 	}
-	e := &Engine{MaxCtx: opts.MaxContext}
+	maxBatch := opts.MaxBatch
+	if maxBatch <= 0 {
+		maxBatch = 1
+	}
+	if maxBatch > MaxBatchLimit {
+		return nil, fmt.Errorf("max batch %d exceeds limit %d", maxBatch, MaxBatchLimit)
+	}
+	e := &Engine{MaxCtx: opts.MaxContext, MaxBatch: maxBatch}
 	t0 := time.Now()
 	gf, err := gguf.Open(opts.ModelPath, gguf.OpenOptions{Mmap: true})
 	if err != nil {
@@ -213,15 +247,15 @@ func LoadModel(opts Options) (*Engine, error) {
 	e.outNorm = tmap["output_norm.weight"].bda
 	e.output = tmap["output.weight"]
 
-	kvBytes := calcKVBytes(e.Config, e.MaxCtx)
+	kvBytes := calcKVBytes(e.Config, e.MaxCtx, e.MaxBatch)
 	e.kvBuf, err = e.ctx.CreateBuffer(kvBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
 	if err != nil {
 		e.Close()
 		return nil, fmt.Errorf("alloc KV cache (%d bytes): %w", kvBytes, err)
 	}
-	e.layers, _ = assembleLayers(e.Config, tmap, e.kvBuf.BDA, e.MaxCtx)
+	e.layers, _ = assembleLayers(e.Config, tmap, e.kvBuf.BDA, e.MaxCtx, e.MaxBatch)
 
-	e.scratch, err = allocScratch(e.ctx, e.Config)
+	e.scratch, err = allocScratch(e.ctx, e.Config, e.MaxBatch)
 	if err != nil {
 		e.Close()
 		return nil, err
@@ -263,7 +297,7 @@ func (e *Engine) Pipelines() *Pipelines {
 }
 
 func (e *Engine) destroyBuffers() {
-	for _, b := range []*vk.Buffer{e.scratch.hostLogit, e.scratch.hostOut, e.scratch.buf, e.kvBuf, e.weights} {
+	for _, b := range []*vk.Buffer{e.scratch.hostLogit, e.scratch.hostOut, e.scratch.hostMeta, e.scratch.buf, e.kvBuf, e.weights} {
 		if b != nil {
 			e.ctx.DestroyBuffer(b)
 		}

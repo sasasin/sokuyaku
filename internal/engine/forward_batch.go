@@ -1,0 +1,218 @@
+package engine
+
+import (
+	"fmt"
+	"unsafe"
+
+	"github.com/sasasin/sokuyaku/internal/gguf"
+	"github.com/sasasin/sokuyaku/internal/spirv"
+	"github.com/sasasin/sokuyaku/internal/vk"
+)
+
+// BatchItem describes one active sequence participating in ForwardBatchStep.
+type BatchItem struct {
+	Token int32
+	Pos   int
+	Slot  int
+}
+
+func (e *Engine) recordMatVecBatch(cb *vk.CommandBuffer, w gpuTensor, xBDA, yBDA uint64, batch uint32) error {
+	gx := (w.rows + 3) / 4
+	switch w.typ {
+	case gguf.TypeQ4_K:
+		pc := spirv.MatVecQ4KBatchPC{AddrW: w.bda, AddrX: xBDA, AddrY: yBDA, Rows: w.rows, Cols: w.cols, Batch: batch}
+		e.ctx.CmdBindDispatch(cb, e.pipes.matvecQ4KBatch, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), [3]uint32{gx, 1, 1})
+		return nil
+	case gguf.TypeQ6_K:
+		pc := spirv.MatVecQ6KBatchPC{AddrW: w.bda, AddrX: xBDA, AddrY: yBDA, Rows: w.rows, Cols: w.cols, Batch: batch}
+		e.ctx.CmdBindDispatch(cb, e.pipes.matvecQ6KBatch, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), [3]uint32{gx, 1, 1})
+		return nil
+	default:
+		return fmt.Errorf("unsupported GPU batched matvec tensor type %s", w.typ)
+	}
+}
+
+func (e *Engine) recordLayerBatch(cb *vk.CommandBuffer, lw *gpuLayer, batch uint32) error {
+	cfg := e.Config
+	eps := float32(cfg.RMSNormEps)
+	d := uint32(cfg.EmbeddingLength)
+	dFF := uint32(cfg.FFNLength)
+	nHead := uint32(cfg.HeadCount)
+	nKV := uint32(cfg.HeadCountKV)
+	sc := attnScaleF32(cfg.KeyLength)
+	slotStride := uint32(lw.kvSlotBytes / 4)
+
+	normPC := spirv.RMSNormPC{AddrX: e.scratch.h, AddrW: lw.attnNorm, AddrOut: e.scratch.normed, N: d, Eps: eps}
+	e.ctx.CmdBindDispatch(cb, e.pipes.rmsnormBatch, unsafe.Pointer(&normPC), uint32(unsafe.Sizeof(normPC)), [3]uint32{1, batch, 1})
+	e.ctx.CmdBarrierCompute(cb)
+
+	if err := e.recordMatVecBatch(cb, lw.wqkv, e.scratch.normed, e.scratch.qkv, batch); err != nil {
+		return err
+	}
+	e.ctx.CmdBarrierCompute(cb)
+
+	cosAddr, sinAddr := e.rope.swaCos, e.rope.swaSin
+	if lw.isFull {
+		cosAddr, sinAddr = e.rope.fullCos, e.rope.fullSin
+	}
+	qkPC := spirv.QKNormRoPEKVBatchPC{
+		AddrQKV: e.scratch.qkv, AddrQNorm: lw.qNorm, AddrKNorm: lw.kNorm,
+		AddrCos: cosAddr, AddrSin: sinAddr, AddrKCache: lw.kCache, AddrVCache: lw.vCache,
+		AddrMeta: e.scratch.meta, NHead: nHead, NHeadKV: nKV, KVCap: lw.kvCap,
+		SlotStride: slotStride, Eps: eps,
+	}
+	e.ctx.CmdBindDispatch(cb, e.pipes.qkNormRoPEKVBatch, unsafe.Pointer(&qkPC), uint32(unsafe.Sizeof(qkPC)), [3]uint32{nHead + nKV, batch, 1})
+	e.ctx.CmdBarrierCompute(cb)
+
+	attnPC := spirv.AttentionGQABatchPC{
+		AddrQKV: e.scratch.qkv, AddrKCache: lw.kCache, AddrVCache: lw.vCache, AddrOut: e.scratch.attnOut,
+		AddrMeta: e.scratch.meta, NHead: nHead, NHeadKV: nKV, KVCap: lw.kvCap,
+		KVWindow: lw.kvWindow, SlotStride: slotStride, AttnScale: sc,
+	}
+	e.ctx.CmdBindDispatch(cb, e.pipes.attentionGQABatch, unsafe.Pointer(&attnPC), uint32(unsafe.Sizeof(attnPC)), [3]uint32{nHead, batch, 1})
+	e.ctx.CmdBarrierCompute(cb)
+
+	if err := e.recordMatVecBatch(cb, lw.wo, e.scratch.attnOut, e.scratch.projOut, batch); err != nil {
+		return err
+	}
+	e.ctx.CmdBarrierCompute(cb)
+
+	postPC := spirv.PostNormAddPC{AddrRes: e.scratch.h, AddrX: e.scratch.projOut, AddrW: lw.attnPost, N: d, Eps: eps}
+	e.ctx.CmdBindDispatch(cb, e.pipes.postNormAddBatch, unsafe.Pointer(&postPC), uint32(unsafe.Sizeof(postPC)), [3]uint32{1, batch, 1})
+	e.ctx.CmdBarrierCompute(cb)
+
+	normPC = spirv.RMSNormPC{AddrX: e.scratch.h, AddrW: lw.ffnNorm, AddrOut: e.scratch.normed, N: d, Eps: eps}
+	e.ctx.CmdBindDispatch(cb, e.pipes.rmsnormBatch, unsafe.Pointer(&normPC), uint32(unsafe.Sizeof(normPC)), [3]uint32{1, batch, 1})
+	e.ctx.CmdBarrierCompute(cb)
+
+	if err := e.recordMatVecBatch(cb, lw.ffnUp, e.scratch.normed, e.scratch.ffnGU, batch); err != nil {
+		return err
+	}
+	e.ctx.CmdBarrierCompute(cb)
+
+	swiPC := spirv.SwiGLUPC{AddrGU: e.scratch.ffnGU, AddrOut: e.scratch.ffnAct, N: dFF}
+	e.ctx.CmdBindDispatch(cb, e.pipes.swigluBatch, unsafe.Pointer(&swiPC), uint32(unsafe.Sizeof(swiPC)), [3]uint32{(dFF + 255) / 256, batch, 1})
+	e.ctx.CmdBarrierCompute(cb)
+
+	if err := e.recordMatVecBatch(cb, lw.ffnDown, e.scratch.ffnAct, e.scratch.projOut, batch); err != nil {
+		return err
+	}
+	e.ctx.CmdBarrierCompute(cb)
+
+	postPC = spirv.PostNormAddPC{AddrRes: e.scratch.h, AddrX: e.scratch.projOut, AddrW: lw.ffnPost, N: d, Eps: eps}
+	e.ctx.CmdBindDispatch(cb, e.pipes.postNormAddBatch, unsafe.Pointer(&postPC), uint32(unsafe.Sizeof(postPC)), [3]uint32{1, batch, 1})
+	e.ctx.CmdBarrierCompute(cb)
+	return nil
+}
+
+func (e *Engine) validateBatchItems(items []BatchItem) error {
+	if len(items) == 0 || len(items) > e.MaxBatch {
+		return fmt.Errorf("batch size %d out of range [1, %d]", len(items), e.MaxBatch)
+	}
+	for i, it := range items {
+		if it.Pos < 0 || it.Pos >= e.MaxCtx {
+			return fmt.Errorf("batch[%d] pos %d out of range [0, %d)", i, it.Pos, e.MaxCtx)
+		}
+		if it.Token < 0 || int(it.Token) >= e.Config.VocabSize {
+			return fmt.Errorf("batch[%d] token %d out of vocab [0, %d)", i, it.Token, e.Config.VocabSize)
+		}
+		if it.Slot < 0 || it.Slot >= e.MaxBatch {
+			return fmt.Errorf("batch[%d] slot %d out of range [0, %d)", i, it.Slot, e.MaxBatch)
+		}
+	}
+	return nil
+}
+
+// ForwardBatchStep executes one lockstep forward pass across B active sequences (1..MaxBatch).
+// For len(items)==1 targeting slot 0 it delegates to ForwardStep.
+func (e *Engine) ForwardBatchStep(items []BatchItem, wantLogits bool) ([]int32, error) {
+	if err := e.validateBatchItems(items); err != nil {
+		return nil, err
+	}
+	if len(items) == 1 && items[0].Slot == 0 {
+		tok, err := e.ForwardStep(items[0].Token, items[0].Pos, wantLogits)
+		if err != nil {
+			return nil, err
+		}
+		return []int32{tok}, nil
+	}
+
+	batch := uint32(len(items))
+	for i, it := range items {
+		base := i * 4
+		e.scratch.metaPtr[base+0] = uint32(it.Token)
+		e.scratch.metaPtr[base+1] = uint32(it.Pos)
+		e.scratch.metaPtr[base+2] = uint32(it.Slot)
+		e.scratch.metaPtr[base+3] = 0
+	}
+
+	cb := e.cb
+	if err := e.ctx.BeginCmd(cb, vk.CmdUsageOneTime); err != nil {
+		return nil, err
+	}
+	if e.gpuProf != nil {
+		e.gpuProf.BeginCB(cb, "batch_step")
+	}
+
+	metaOff := e.scratch.meta - e.scratch.buf.BDA
+	e.ctx.CmdCopyBuffer(cb, e.scratch.hostMeta, 0, e.scratch.buf, metaOff, uint64(batch)*16)
+	e.ctx.CmdBarrierAll(cb)
+
+	d := uint32(e.Config.EmbeddingLength)
+	eps := float32(e.Config.RMSNormEps)
+	vocab := uint32(e.Config.VocabSize)
+
+	embPC := spirv.EmbedQ4KBatchPC{AddrW: e.tokEmbd.bda, AddrOut: e.scratch.h, AddrMeta: e.scratch.meta, Cols: d}
+	e.ctx.CmdBindDispatch(cb, e.pipes.embedQ4KBatch, unsafe.Pointer(&embPC), uint32(unsafe.Sizeof(embPC)), [3]uint32{d / 256, batch, 1})
+	e.ctx.CmdBarrierCompute(cb)
+
+	for i := range e.layers {
+		if err := e.recordLayerBatch(cb, &e.layers[i], batch); err != nil {
+			return nil, err
+		}
+	}
+
+	normPC := spirv.RMSNormPC{AddrX: e.scratch.h, AddrW: e.outNorm, AddrOut: e.scratch.normed, N: d, Eps: eps}
+	e.ctx.CmdBindDispatch(cb, e.pipes.rmsnormBatch, unsafe.Pointer(&normPC), uint32(unsafe.Sizeof(normPC)), [3]uint32{1, batch, 1})
+	e.ctx.CmdBarrierCompute(cb)
+
+	if err := e.recordMatVecBatch(cb, e.output, e.scratch.normed, e.scratch.logits, batch); err != nil {
+		return nil, err
+	}
+	e.ctx.CmdBarrierCompute(cb)
+
+	a1PC := spirv.ArgmaxStage1PC{AddrLogits: e.scratch.logits, AddrVals: e.scratch.stage1Val, AddrIdxs: e.scratch.stage1Idx, N: vocab}
+	e.ctx.CmdBindDispatch(cb, e.pipes.argmaxStage1Batch, unsafe.Pointer(&a1PC), uint32(unsafe.Sizeof(a1PC)), [3]uint32{256, batch, 1})
+	e.ctx.CmdBarrierCompute(cb)
+
+	a2PC := spirv.ArgmaxStage2PC{AddrVals: e.scratch.stage1Val, AddrIdxs: e.scratch.stage1Idx, AddrOut: e.scratch.argmaxOut, Count: 256}
+	e.ctx.CmdBindDispatch(cb, e.pipes.argmaxStage2Batch, unsafe.Pointer(&a2PC), uint32(unsafe.Sizeof(a2PC)), [3]uint32{1, batch, 1})
+	e.ctx.CmdBarrierAll(cb)
+
+	outOff := e.scratch.argmaxOut - e.scratch.buf.BDA
+	e.ctx.CmdCopyBuffer(cb, e.scratch.buf, outOff, e.scratch.hostOut, 0, uint64(batch)*4)
+	if wantLogits {
+		logOff := e.scratch.logits - e.scratch.buf.BDA
+		e.ctx.CmdCopyBuffer(cb, e.scratch.buf, logOff, e.scratch.hostLogit, 0, uint64(batch)*uint64(vocab)*4)
+	}
+	if e.gpuProf != nil {
+		e.gpuProf.EndCB(cb)
+	}
+	if err := e.ctx.EndCmd(cb); err != nil {
+		return nil, err
+	}
+	if err := e.ctx.SubmitAndWait(0, cb); err != nil {
+		return nil, err
+	}
+	if e.gpuProf != nil {
+		if err := e.gpuProf.Flush(); err != nil {
+			return nil, err
+		}
+	}
+
+	out := make([]int32, len(items))
+	for i := range items {
+		out[i] = int32(e.scratch.hostToks[i])
+	}
+	return out, nil
+}

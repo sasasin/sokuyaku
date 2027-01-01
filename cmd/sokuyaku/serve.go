@@ -38,6 +38,7 @@ func runServe(opts cliOpts) int {
 		ModelPath:  modelPath,
 		GPUSpec:    opts.gpu,
 		MaxContext: opts.maxCtx,
+		MaxBatch:   engine.MaxBatchLimit,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ERROR: engine init failed: %v\n", err)
@@ -45,14 +46,17 @@ func runServe(opts cliOpts) int {
 	}
 	defer eng.Close()
 
+	sched := engine.NewBatchScheduler(eng)
+	defer sched.Close()
+
 	lp := eng.LoadProfile()
-	fmt.Fprintf(os.Stderr, "ready on %s (gpu=%s, load=%.1f ms)\n",
-		opts.listen, eng.GPUName(),
+	fmt.Fprintf(os.Stderr, "ready on %s (gpu=%s, max_batch=%d, load=%.1f ms)\n",
+		opts.listen, eng.GPUName(), eng.MaxBatch,
 		lp.ModelOpenMS+lp.TokenizerBuildMS+lp.PipelineBuildMS+lp.WeightUploadMS)
 
 	srv := &http.Server{
 		Addr:              opts.listen,
-		Handler:           server.New(server.NewEngineBackend(eng, opts.model)),
+		Handler:           server.New(server.NewSchedulerBackend(sched, opts.model)),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 

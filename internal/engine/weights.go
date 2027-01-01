@@ -18,21 +18,22 @@ type gpuTensor struct {
 }
 
 type gpuLayer struct {
-	isFull   bool
-	kvCap    uint32
-	kvWindow uint32
-	attnNorm uint64
-	wqkv     gpuTensor
-	qNorm    uint64
-	kNorm    uint64
-	wo       gpuTensor
-	attnPost uint64
-	ffnNorm  uint64
-	ffnUp    gpuTensor
-	ffnDown  gpuTensor
-	ffnPost  uint64
-	kCache   uint64
-	vCache   uint64
+	isFull      bool
+	kvCap       uint32
+	kvWindow    uint32
+	kvSlotBytes uint64
+	attnNorm    uint64
+	wqkv        gpuTensor
+	qNorm       uint64
+	kNorm       uint64
+	wo          gpuTensor
+	attnPost    uint64
+	ffnNorm     uint64
+	ffnUp       gpuTensor
+	ffnDown     gpuTensor
+	ffnPost     uint64
+	kCache      uint64
+	vCache      uint64
 }
 
 type uploadItem struct {
@@ -189,7 +190,7 @@ func copyItemChunked(ctx *vk.Context, cb *vk.CommandBuffer, staging *vk.Buffer, 
 	return nil
 }
 
-func assembleLayers(cfg gguf.PLaMo3Config, tmap map[string]gpuTensor, kvBase uint64, maxCtx int) ([]gpuLayer, uint64) {
+func assembleLayers(cfg gguf.PLaMo3Config, tmap map[string]gpuTensor, kvBase uint64, maxCtx, maxBatch int) ([]gpuLayer, uint64) {
 	layers := make([]gpuLayer, cfg.BlockCount)
 	kvDim := uint64(cfg.HeadCountKV * cfg.ValueLength * 4)
 	off := kvBase
@@ -202,33 +203,35 @@ func assembleLayers(cfg gguf.PLaMo3Config, tmap map[string]gpuTensor, kvBase uin
 			kvCap = uint32(min(cfg.SlidingWindow, maxCtx))
 			kvWin = uint32(cfg.SlidingWindow)
 		}
+		slotBytes := align256(uint64(kvCap) * kvDim)
+		totalOne := slotBytes * uint64(maxBatch)
 		kOff := off
-		bytes := align256(uint64(kvCap) * kvDim)
-		off += bytes
+		off += totalOne
 		vOff := off
-		off += bytes
+		off += totalOne
 		layers[i] = gpuLayer{
-			isFull:   isFull,
-			kvCap:    kvCap,
-			kvWindow: kvWin,
-			attnNorm: tmap[pfx+"attn_norm.weight"].bda,
-			wqkv:     tmap[pfx+"attn_qkv.weight"],
-			qNorm:    tmap[pfx+"attn_q_norm.weight"].bda,
-			kNorm:    tmap[pfx+"attn_k_norm.weight"].bda,
-			wo:       tmap[pfx+"attn_output.weight"],
-			attnPost: tmap[pfx+"post_attention_norm"].bda,
-			ffnNorm:  tmap[pfx+"ffn_norm.weight"].bda,
-			ffnUp:    tmap[pfx+"ffn_up.weight"],
-			ffnDown:  tmap[pfx+"ffn_down.weight"],
-			ffnPost:  tmap[pfx+"post_ffw_norm"].bda,
-			kCache:   kOff,
-			vCache:   vOff,
+			isFull:      isFull,
+			kvCap:       kvCap,
+			kvWindow:    kvWin,
+			kvSlotBytes: slotBytes,
+			attnNorm:    tmap[pfx+"attn_norm.weight"].bda,
+			wqkv:        tmap[pfx+"attn_qkv.weight"],
+			qNorm:       tmap[pfx+"attn_q_norm.weight"].bda,
+			kNorm:       tmap[pfx+"attn_k_norm.weight"].bda,
+			wo:          tmap[pfx+"attn_output.weight"],
+			attnPost:    tmap[pfx+"post_attention_norm"].bda,
+			ffnNorm:     tmap[pfx+"ffn_norm.weight"].bda,
+			ffnUp:       tmap[pfx+"ffn_up.weight"],
+			ffnDown:     tmap[pfx+"ffn_down.weight"],
+			ffnPost:     tmap[pfx+"post_ffw_norm"].bda,
+			kCache:      kOff,
+			vCache:      vOff,
 		}
 	}
 	return layers, off - kvBase
 }
 
-func calcKVBytes(cfg gguf.PLaMo3Config, maxCtx int) uint64 {
+func calcKVBytes(cfg gguf.PLaMo3Config, maxCtx, maxBatch int) uint64 {
 	kvDim := uint64(cfg.HeadCountKV * cfg.ValueLength * 4)
 	var total uint64
 	for i := range cfg.BlockCount {
@@ -236,7 +239,7 @@ func calcKVBytes(cfg gguf.PLaMo3Config, maxCtx int) uint64 {
 		if !cfg.IsFullAttention(i) && cfg.SlidingWindow > 0 {
 			kvCap = uint64(min(cfg.SlidingWindow, maxCtx))
 		}
-		total += 2 * align256(kvCap*kvDim)
+		total += 2 * align256(kvCap*kvDim) * uint64(maxBatch)
 	}
 	return total
 }

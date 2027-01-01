@@ -29,6 +29,7 @@ type mockBackend struct {
 
 func (m *mockBackend) ModelIDs() []string              { return []string{"plamo-3-translate"} }
 func (m *mockBackend) MaxContext() int                 { return 4096 }
+func (m *mockBackend) MaxConcurrency() int             { return 1 }
 func (m *mockBackend) Tokenizer() *tokenizer.Tokenizer { return m.tok }
 func (m *mockBackend) Generate(ctx context.Context, req engine.GenerateRequest) (*engine.GenerateResult, error) {
 	res := &engine.GenerateResult{FinishReason: m.finish}
@@ -170,13 +171,16 @@ func TestSakuttoProtocolE2EWithVulkan08B(t *testing.T) {
 	if err != nil {
 		t.Skipf("0.8b model not cached: %v", err)
 	}
-	eng, err := engine.LoadModel(engine.Options{ModelPath: modelPath, MaxContext: 2048})
+	eng, err := engine.LoadModel(engine.Options{ModelPath: modelPath, MaxContext: 2048, MaxBatch: engine.MaxBatchLimit})
 	if err != nil {
 		t.Fatalf("LoadModel: %v", err)
 	}
 	defer eng.Close()
 
-	srv := New(NewEngineBackend(eng, "0.8b"))
+	sched := engine.NewBatchScheduler(eng)
+	defer sched.Close()
+
+	srv := New(NewSchedulerBackend(sched, "0.8b"))
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 

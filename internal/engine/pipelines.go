@@ -10,19 +10,29 @@ import (
 
 // Pipelines holds all compiled Vulkan compute pipelines for PLaMo-3 inference.
 type Pipelines struct {
-	ctx          *vk.Context
-	copyF32      *vk.ComputePipeline
-	embedQ4K     *vk.ComputePipeline
-	rmsnorm      *vk.ComputePipeline
-	postNormAdd  *vk.ComputePipeline
-	matvecQ4K    *vk.ComputePipeline
-	matvecQ6K    *vk.ComputePipeline
-	qkNormRoPEKV *vk.ComputePipeline
-	attentionGQA *vk.ComputePipeline
-	swiglu       *vk.ComputePipeline
-	argmaxStage1 *vk.ComputePipeline
-	argmaxStage2 *vk.ComputePipeline
-	named        []*vk.ComputePipeline
+	ctx               *vk.Context
+	copyF32           *vk.ComputePipeline
+	embedQ4K          *vk.ComputePipeline
+	rmsnorm           *vk.ComputePipeline
+	postNormAdd       *vk.ComputePipeline
+	matvecQ4K         *vk.ComputePipeline
+	matvecQ6K         *vk.ComputePipeline
+	qkNormRoPEKV      *vk.ComputePipeline
+	attentionGQA      *vk.ComputePipeline
+	swiglu            *vk.ComputePipeline
+	argmaxStage1      *vk.ComputePipeline
+	argmaxStage2      *vk.ComputePipeline
+	embedQ4KBatch     *vk.ComputePipeline
+	rmsnormBatch      *vk.ComputePipeline
+	postNormAddBatch  *vk.ComputePipeline
+	matvecQ4KBatch    *vk.ComputePipeline
+	matvecQ6KBatch    *vk.ComputePipeline
+	qkNormRoPEKVBatch *vk.ComputePipeline
+	attentionGQABatch *vk.ComputePipeline
+	swigluBatch       *vk.ComputePipeline
+	argmaxStage1Batch *vk.ComputePipeline
+	argmaxStage2Batch *vk.ComputePipeline
+	named             []*vk.ComputePipeline
 }
 
 // NewPipelines compiles all production compute pipelines on ctx.
@@ -33,6 +43,14 @@ func NewPipelines(ctx *vk.Context) (*Pipelines, error) {
 		return nil, err
 	}
 	if err := initPipelinesAttnFFN(ctx, p); err != nil {
+		p.Close()
+		return nil, err
+	}
+	if err := initPipelinesBatchCore(ctx, p); err != nil {
+		p.Close()
+		return nil, err
+	}
+	if err := initPipelinesBatchAttnFFN(ctx, p); err != nil {
 		p.Close()
 		return nil, err
 	}
@@ -137,6 +155,96 @@ func initPipelinesAttnFFN(ctx *vk.Context, p *Pipelines) error {
 	return nil
 }
 
+func initPipelinesBatchCore(ctx *vk.Context, p *Pipelines) error {
+	var embPC spirv.EmbedQ4KBatchPC
+	var normPC spirv.RMSNormPC
+	var postPC spirv.PostNormAddPC
+	var q4PC spirv.MatVecQ4KBatchPC
+	var q6PC spirv.MatVecQ6KBatchPC
+
+	var err error
+	if p.embedQ4KBatch, err = ctx.CreateComputePipeline(spirv.BuildEmbedLookupQ4KBatch(), uint32(unsafe.Sizeof(embPC)), 32); err != nil {
+		return fmt.Errorf("create embed_q4k_batch: %w", err)
+	}
+	p.embedQ4KBatch.Name = "embed_q4k_batch"
+	ctx.SetPipelineName(p.embedQ4KBatch, "embed_q4k_batch")
+	p.named = append(p.named, p.embedQ4KBatch)
+
+	if p.rmsnormBatch, err = ctx.CreateComputePipeline(spirv.BuildRMSNormBatch(), uint32(unsafe.Sizeof(normPC)), 32); err != nil {
+		return fmt.Errorf("create rmsnorm_batch: %w", err)
+	}
+	p.rmsnormBatch.Name = "rmsnorm_batch"
+	ctx.SetPipelineName(p.rmsnormBatch, "rmsnorm_batch")
+	p.named = append(p.named, p.rmsnormBatch)
+
+	if p.postNormAddBatch, err = ctx.CreateComputePipeline(spirv.BuildPostNormAddBatch(), uint32(unsafe.Sizeof(postPC)), 32); err != nil {
+		return fmt.Errorf("create post_norm_add_batch: %w", err)
+	}
+	p.postNormAddBatch.Name = "post_norm_add_batch"
+	ctx.SetPipelineName(p.postNormAddBatch, "post_norm_add_batch")
+	p.named = append(p.named, p.postNormAddBatch)
+
+	if p.matvecQ4KBatch, err = ctx.CreateComputePipeline(spirv.BuildMatVecQ4KBatch(), uint32(unsafe.Sizeof(q4PC)), 32); err != nil {
+		return fmt.Errorf("create matvec_q4k_batch: %w", err)
+	}
+	p.matvecQ4KBatch.Name = "matvec_q4k_batch"
+	ctx.SetPipelineName(p.matvecQ4KBatch, "matvec_q4k_batch")
+	p.named = append(p.named, p.matvecQ4KBatch)
+
+	if p.matvecQ6KBatch, err = ctx.CreateComputePipeline(spirv.BuildMatVecQ6KBatch(), uint32(unsafe.Sizeof(q6PC)), 32); err != nil {
+		return fmt.Errorf("create matvec_q6k_batch: %w", err)
+	}
+	p.matvecQ6KBatch.Name = "matvec_q6k_batch"
+	ctx.SetPipelineName(p.matvecQ6KBatch, "matvec_q6k_batch")
+	p.named = append(p.named, p.matvecQ6KBatch)
+	return nil
+}
+
+func initPipelinesBatchAttnFFN(ctx *vk.Context, p *Pipelines) error {
+	var qkPC spirv.QKNormRoPEKVBatchPC
+	var attnPC spirv.AttentionGQABatchPC
+	var swiPC spirv.SwiGLUPC
+	var a1PC spirv.ArgmaxStage1PC
+	var a2PC spirv.ArgmaxStage2PC
+
+	var err error
+	if p.qkNormRoPEKVBatch, err = ctx.CreateComputePipeline(spirv.BuildQKNormRoPEKVBatch(), uint32(unsafe.Sizeof(qkPC)), 32); err != nil {
+		return fmt.Errorf("create qk_norm_rope_kv_batch: %w", err)
+	}
+	p.qkNormRoPEKVBatch.Name = "qk_norm_rope_kv_batch"
+	ctx.SetPipelineName(p.qkNormRoPEKVBatch, "qk_norm_rope_kv_batch")
+	p.named = append(p.named, p.qkNormRoPEKVBatch)
+
+	if p.attentionGQABatch, err = ctx.CreateComputePipeline(spirv.BuildAttentionGQABatch(), uint32(unsafe.Sizeof(attnPC)), 32); err != nil {
+		return fmt.Errorf("create attention_gqa_batch: %w", err)
+	}
+	p.attentionGQABatch.Name = "attention_gqa_batch"
+	ctx.SetPipelineName(p.attentionGQABatch, "attention_gqa_batch")
+	p.named = append(p.named, p.attentionGQABatch)
+
+	if p.swigluBatch, err = ctx.CreateComputePipeline(spirv.BuildSwiGLUBatch(), uint32(unsafe.Sizeof(swiPC)), 32); err != nil {
+		return fmt.Errorf("create swiglu_batch: %w", err)
+	}
+	p.swigluBatch.Name = "swiglu_batch"
+	ctx.SetPipelineName(p.swigluBatch, "swiglu_batch")
+	p.named = append(p.named, p.swigluBatch)
+
+	if p.argmaxStage1Batch, err = ctx.CreateComputePipeline(spirv.BuildArgmaxStage1Batch(), uint32(unsafe.Sizeof(a1PC)), 32); err != nil {
+		return fmt.Errorf("create argmax_stage1_batch: %w", err)
+	}
+	p.argmaxStage1Batch.Name = "argmax_stage1_batch"
+	ctx.SetPipelineName(p.argmaxStage1Batch, "argmax_stage1_batch")
+	p.named = append(p.named, p.argmaxStage1Batch)
+
+	if p.argmaxStage2Batch, err = ctx.CreateComputePipeline(spirv.BuildArgmaxStage2Batch(), uint32(unsafe.Sizeof(a2PC)), 32); err != nil {
+		return fmt.Errorf("create argmax_stage2_batch: %w", err)
+	}
+	p.argmaxStage2Batch.Name = "argmax_stage2_batch"
+	ctx.SetPipelineName(p.argmaxStage2Batch, "argmax_stage2_batch")
+	p.named = append(p.named, p.argmaxStage2Batch)
+	return nil
+}
+
 // Close destroys all compiled compute pipelines.
 func (p *Pipelines) Close() {
 	if p == nil || p.ctx == nil {
@@ -157,6 +265,16 @@ func (p *Pipelines) Close() {
 	p.swiglu = nil
 	p.argmaxStage1 = nil
 	p.argmaxStage2 = nil
+	p.embedQ4KBatch = nil
+	p.rmsnormBatch = nil
+	p.postNormAddBatch = nil
+	p.matvecQ4KBatch = nil
+	p.matvecQ6KBatch = nil
+	p.qkNormRoPEKVBatch = nil
+	p.attentionGQABatch = nil
+	p.swigluBatch = nil
+	p.argmaxStage1Batch = nil
+	p.argmaxStage2Batch = nil
 }
 
 // DispatchCopyF32 records an FP32 copy dispatch via Buffer Device Address.
