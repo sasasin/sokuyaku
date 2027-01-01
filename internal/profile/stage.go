@@ -13,6 +13,8 @@ type LoadProfile struct {
 	WeightUploadMS   float64
 	PipelineBuildMS  float64
 	ModelBytes       int64
+	EffectiveCtx     int
+	KVBytes          int64
 }
 
 // TokenizeProfile tracks prompt encoding and decoding wall times and token counts.
@@ -152,8 +154,12 @@ func (sp *SessionProfile) FormatSummary() string {
 		loadTotal = sp.Load.ModelOpenMS + sp.Load.TokenizerBuildMS + sp.Load.WeightUploadMS + sp.Load.PipelineBuildMS
 	}
 	if loadTotal > 0 || sp.Load.ModelBytes > 0 {
-		fmt.Fprintf(&b, "[Load] total=%.2f ms | open=%.2f tok=%.2f upload=%.2f pipe=%.2f | bytes=%d\n",
+		fmt.Fprintf(&b, "[Load] total=%.2f ms | open=%.2f tok=%.2f upload=%.2f pipe=%.2f | bytes=%d",
 			loadTotal, sp.Load.ModelOpenMS, sp.Load.TokenizerBuildMS, sp.Load.WeightUploadMS, sp.Load.PipelineBuildMS, sp.Load.ModelBytes)
+		if sp.Load.EffectiveCtx > 0 || sp.Load.KVBytes > 0 {
+			fmt.Fprintf(&b, " ctx=%d kv=%dB", sp.Load.EffectiveCtx, sp.Load.KVBytes)
+		}
+		b.WriteByte('\n')
 	}
 	if sp.Tokenize.EncodeCalls > 0 || sp.Tokenize.DecodeCalls > 0 {
 		fmt.Fprintf(&b, "[Tokenize] enc=%d calls/%d tok (%.2f ms) | dec=%d calls/%d tok (%.2f ms)\n",

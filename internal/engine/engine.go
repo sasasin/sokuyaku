@@ -34,6 +34,7 @@ type Options struct {
 	MaxVerify         int
 	EnableGPUProf     bool
 	EnablePrefixCache bool
+	Tokenizer         *tokenizer.Tokenizer
 }
 
 type scratchBuffers struct {
@@ -180,6 +181,22 @@ func allocScratch(ctx *vk.Context, cfg gguf.PLaMo3Config, maxBatch int) (scratch
 	return s, nil
 }
 
+// LoadTokenizer reads and builds the GGUF tokenizer without mmap or GPU initialization.
+func LoadTokenizer(modelPath string) (*tokenizer.Tokenizer, float64, error) {
+	t0 := time.Now()
+	gf, err := gguf.Open(modelPath, gguf.OpenOptions{Mmap: false})
+	if err != nil {
+		return nil, 0, err
+	}
+	defer func() { _ = gf.Close() }()
+	tok, err := tokenizer.LoadFromGGUF(gf)
+	ms := float64(time.Since(t0).Microseconds()) / 1000.0
+	if err != nil {
+		return nil, ms, err
+	}
+	return tok, ms, nil
+}
+
 // LoadModel opens a PLaMo 3 Translate GGUF model, initializes Vulkan, and uploads weights to VRAM.
 func LoadModel(opts Options) (*Engine, error) {
 	if opts.MaxContext <= 0 {
@@ -199,7 +216,8 @@ func LoadModel(opts Options) (*Engine, error) {
 	if maxVerify > maxFP32Batch {
 		return nil, fmt.Errorf("max verify %d exceeds limit %d", maxVerify, maxFP32Batch)
 	}
-	e := &Engine{MaxCtx: opts.MaxContext, MaxBatch: maxBatch, MaxVerify: maxVerify}
+	e := &Engine{MaxCtx: opts.MaxContext, MaxBatch: maxBatch, MaxVerify: maxVerify, Tokenizer: opts.Tokenizer}
+	e.loadProf.EffectiveCtx = opts.MaxContext
 	t0 := time.Now()
 	gf, err := gguf.Open(opts.ModelPath, gguf.OpenOptions{Mmap: true})
 	if err != nil {
@@ -219,13 +237,16 @@ func LoadModel(opts Options) (*Engine, error) {
 		ms  float64
 		err error
 	}
-	tokCh := make(chan tokResult, 1)
-	go func() {
-		tTok := time.Now()
-		tok, tErr := tokenizer.LoadFromGGUF(gf)
-		tokCh <- tokResult{tok: tok, ms: float64(time.Since(tTok).Microseconds()) / 1000.0, err: tErr}
-	}()
-	tokDone := false
+	var tokCh chan tokResult
+	tokDone := opts.Tokenizer != nil
+	if !tokDone {
+		tokCh = make(chan tokResult, 1)
+		go func() {
+			tTok := time.Now()
+			tok, tErr := tokenizer.LoadFromGGUF(gf)
+			tokCh <- tokResult{tok: tok, ms: float64(time.Since(tTok).Microseconds()) / 1000.0, err: tErr}
+		}()
+	}
 	waitTok := func() error {
 		if tokDone {
 			return nil
@@ -301,6 +322,7 @@ func (e *Engine) initLoadGPU(opts Options, gf *gguf.File) error {
 	e.output = tmap["output.weight"]
 
 	kvBytes := calcKVBytes(e.Config, e.MaxCtx, e.MaxBatch)
+	e.loadProf.KVBytes = int64(kvBytes)
 	if e.kvBuf, err = e.ctx.CreateBuffer(kvBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0); err != nil {
 		return fmt.Errorf("alloc KV cache (%d bytes): %w", kvBytes, err)
 	}

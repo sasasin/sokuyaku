@@ -8,7 +8,6 @@ import (
 	"os/signal"
 	"slices"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -17,6 +16,7 @@ import (
 	"github.com/sasasin/sokuyaku/internal/modelpath"
 	"github.com/sasasin/sokuyaku/internal/pfml3"
 	"github.com/sasasin/sokuyaku/internal/profile"
+	"github.com/sasasin/sokuyaku/internal/tokenizer"
 )
 
 type cliStopFilter struct {
@@ -116,38 +116,19 @@ type genRunner struct {
 	maxTokens int
 }
 
-func makeDocTranslator(r *genRunner, opts cliOpts, sp *profile.SessionProfile) docconv.TranslateFunc {
-	var profMu sync.Mutex
-	return func(ctx context.Context, chunk string) (string, error) {
-		prompt, err := pfml3.BuildPrompt(pfml3.Request{
-			Text:       chunk,
-			SourceLang: opts.from,
-			TargetLang: opts.to,
-			Form:       opts.form,
-		})
-		if err != nil {
-			return "", err
-		}
-		var localProf profile.SessionProfile
-		tEnc := time.Now()
-		promptIDs := r.eng.Tokenizer.Encode(prompt, true)
-		localProf.Tokenize.EncodeCalls++
-		localProf.Tokenize.EncodeTokens += int64(len(promptIDs))
-		localProf.Tokenize.EncodeMS += float64(time.Since(tEnc).Microseconds()) / 1000.0
-
-		translated, genErr := r.generate(ctx, promptIDs, nil, &localProf)
-		profMu.Lock()
-		sp.Merge(&localProf)
-		profMu.Unlock()
-		return translated, genErr
+func computeEffectiveCtx(maxPromptTokens, maxTokens, maxCtx int) int {
+	need := max(1, maxPromptTokens) + max(0, maxTokens)
+	aligned := max(256, ((need+255)/256)*256)
+	if maxCtx > 0 {
+		return min(maxCtx, aligned)
 	}
+	return aligned
 }
 
-func translateChunksBatched(ctx context.Context, r *genRunner, sched *engine.BatchScheduler, plan *docconv.PreparedDocument, opts cliOpts, sp *profile.SessionProfile) (string, error) {
+func encodePlanPrompts(tok *tokenizer.Tokenizer, plan *docconv.PreparedDocument, opts cliOpts, sp *profile.SessionProfile) ([][]int32, int, error) {
 	chunks := plan.Chunks()
-	n := len(chunks)
-	promptIDs := make([][]int32, n)
-	order := make([]int, n)
+	promptIDs := make([][]int32, len(chunks))
+	maxLen := 0
 	for i, chunk := range chunks {
 		prompt, err := pfml3.BuildPrompt(pfml3.Request{
 			Text:       chunk,
@@ -156,14 +137,42 @@ func translateChunksBatched(ctx context.Context, r *genRunner, sched *engine.Bat
 			Form:       opts.form,
 		})
 		if err != nil {
-			return "", err
+			return nil, 0, err
 		}
 		tEnc := time.Now()
-		ids := r.eng.Tokenizer.Encode(prompt, true)
+		ids := tok.Encode(prompt, true)
 		sp.Tokenize.EncodeCalls++
 		sp.Tokenize.EncodeTokens += int64(len(ids))
 		sp.Tokenize.EncodeMS += float64(time.Since(tEnc).Microseconds()) / 1000.0
 		promptIDs[i] = ids
+		if len(ids) > maxLen {
+			maxLen = len(ids)
+		}
+	}
+	return promptIDs, maxLen, nil
+}
+
+func translateChunksSequential(ctx context.Context, r *genRunner, plan *docconv.PreparedDocument, promptIDs [][]int32, sp *profile.SessionProfile) (string, error) {
+	translated := make([]string, len(promptIDs))
+	for i, ids := range promptIDs {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		var localProf profile.SessionProfile
+		out, err := r.generate(ctx, ids, nil, &localProf)
+		sp.Merge(&localProf)
+		if err != nil {
+			return "", err
+		}
+		translated[i] = out
+	}
+	return plan.Assemble(translated, &sp.DocConv)
+}
+
+func translateChunksBatched(ctx context.Context, r *genRunner, sched *engine.BatchScheduler, plan *docconv.PreparedDocument, promptIDs [][]int32, sp *profile.SessionProfile) (string, error) {
+	n := len(promptIDs)
+	order := make([]int, n)
+	for i := range n {
 		order[i] = i
 	}
 	// Longest-first (LPT) ordering keeps late-wave slots busy and avoids B=1 tails.
@@ -240,6 +249,10 @@ func translateChunksBatched(ctx context.Context, r *genRunner, sched *engine.Bat
 }
 
 func loadSpeculativeFromOpts(opts cliOpts, enablePrefixCache bool) (*engine.SpeculativeEngine, error) {
+	return loadSpeculativeWithCtx(opts, enablePrefixCache, opts.maxCtx, nil)
+}
+
+func loadSpeculativeWithCtx(opts cliOpts, enablePrefixCache bool, maxCtx int, tok *tokenizer.Tokenizer) (*engine.SpeculativeEngine, error) {
 	targetPath, err := modelpath.Resolve(modelpath.Options{
 		Size:      opts.model,
 		ModelPath: opts.modelPath,
@@ -259,38 +272,63 @@ func loadSpeculativeFromOpts(opts cliOpts, enablePrefixCache bool) (*engine.Spec
 		engine.Options{
 			ModelPath:         targetPath,
 			GPUSpec:           opts.gpu,
-			MaxContext:        opts.maxCtx,
+			MaxContext:        maxCtx,
 			MaxBatch:          1,
 			MaxVerify:         engine.MaxVerifyLimit,
 			EnablePrefixCache: enablePrefixCache,
+			Tokenizer:         tok,
 		},
 		engine.Options{
 			ModelPath:         draftPath,
 			GPUSpec:           opts.gpu,
-			MaxContext:        opts.maxCtx,
+			MaxContext:        maxCtx,
 			EnablePrefixCache: enablePrefixCache,
+			Tokenizer:         tok,
 		},
 	)
 }
 
+func preloadPlanPrompts(opts cliOpts, plan *docconv.PreparedDocument, sp *profile.SessionProfile) (modelPath string, tok *tokenizer.Tokenizer, tokMS float64, promptIDs [][]int32, effCtx int, err error) {
+	modelPath, err = modelpath.Resolve(modelpath.Options{
+		Size:      opts.model,
+		ModelPath: opts.modelPath,
+		ModelDir:  opts.modelDir,
+	})
+	if err != nil {
+		return "", nil, 0, nil, 0, err
+	}
+	tok, tokMS, err = engine.LoadTokenizer(modelPath)
+	if err != nil {
+		return "", nil, 0, nil, 0, fmt.Errorf("tokenizer init failed: %w", err)
+	}
+	var maxPromptTok int
+	promptIDs, maxPromptTok, err = encodePlanPrompts(tok, plan, opts, sp)
+	if err != nil {
+		return "", nil, 0, nil, 0, err
+	}
+	effCtx = computeEffectiveCtx(maxPromptTok, opts.maxTokens, opts.maxCtx)
+	return modelPath, tok, tokMS, promptIDs, effCtx, nil
+}
+
 func translatePlanWithSpeculative(ctx context.Context, opts cliOpts, plan *docconv.PreparedDocument, sp *profile.SessionProfile) (string, error) {
-	se, err := loadSpeculativeFromOpts(opts, true)
+	_, tok, tokMS, promptIDs, effCtx, err := preloadPlanPrompts(opts, plan, sp)
+	if err != nil {
+		return "", err
+	}
+	se, err := loadSpeculativeWithCtx(opts, true, effCtx, tok)
 	if err != nil {
 		return "", fmt.Errorf("engine init failed: %w", err)
 	}
 	defer se.Close()
 	sp.Load = se.LoadProfile()
+	sp.Load.TokenizerBuildMS = tokMS
 	sp.Infer.MaxBatch = 1
 	runner := &genRunner{eng: se.Target(), gen: se, maxTokens: opts.maxTokens}
-	return plan.Translate(ctx, 1, makeDocTranslator(runner, opts, sp), &sp.DocConv)
+	return translateChunksSequential(ctx, runner, plan, promptIDs, sp)
 }
 
 func translatePlanStandard(ctx context.Context, opts cliOpts, plan *docconv.PreparedDocument, sp *profile.SessionProfile) (string, error) {
-	modelPath, err := modelpath.Resolve(modelpath.Options{
-		Size:      opts.model,
-		ModelPath: opts.modelPath,
-		ModelDir:  opts.modelDir,
-	})
+	modelPath, tok, tokMS, promptIDs, effCtx, err := preloadPlanPrompts(opts, plan, sp)
 	if err != nil {
 		return "", err
 	}
@@ -298,24 +336,26 @@ func translatePlanStandard(ctx context.Context, opts cliOpts, plan *docconv.Prep
 	eng, err := engine.LoadModel(engine.Options{
 		ModelPath:         modelPath,
 		GPUSpec:           opts.gpu,
-		MaxContext:        opts.maxCtx,
+		MaxContext:        effCtx,
 		MaxBatch:          effectiveBatch,
 		EnablePrefixCache: true,
+		Tokenizer:         tok,
 	})
 	if err != nil {
 		return "", fmt.Errorf("engine init failed: %w", err)
 	}
 	defer eng.Close()
 	sp.Load = eng.LoadProfile()
+	sp.Load.TokenizerBuildMS = tokMS
 	sp.Infer.MaxBatch = eng.MaxBatch
 	if effectiveBatch > 1 {
 		sched := engine.NewBatchScheduler(eng)
 		defer sched.Close()
 		runner := &genRunner{eng: eng, gen: sched, maxTokens: opts.maxTokens}
-		return translateChunksBatched(ctx, runner, sched, plan, opts, sp)
+		return translateChunksBatched(ctx, runner, sched, plan, promptIDs, sp)
 	}
 	runner := &genRunner{eng: eng, gen: eng, maxTokens: opts.maxTokens}
-	return plan.Translate(ctx, 1, makeDocTranslator(runner, opts, sp), &sp.DocConv)
+	return translateChunksSequential(ctx, runner, plan, promptIDs, sp)
 }
 
 func runDocumentTranslate(ctx context.Context, opts cliOpts, src *docconv.Source, out io.Writer, sp *profile.SessionProfile, tWall time.Time) int {
@@ -447,30 +487,44 @@ func runTranslate(opts cliOpts, in io.Reader, out io.Writer) int {
 }
 
 func runStreamPlainStdin(ctx context.Context, opts cliOpts, prompt string, out io.Writer, sp *profile.SessionProfile, tWall time.Time) int {
+	modelPath, err := modelpath.Resolve(modelpath.Options{
+		Size:      opts.model,
+		ModelPath: opts.modelPath,
+		ModelDir:  opts.modelDir,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
+		return 1
+	}
+	tok, tokMS, err := engine.LoadTokenizer(modelPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ERROR: tokenizer init failed: %v\n", err)
+		return 1
+	}
+	tEnc := time.Now()
+	promptIDs := tok.Encode(prompt, true)
+	sp.Tokenize.EncodeCalls = 1
+	sp.Tokenize.EncodeTokens = int64(len(promptIDs))
+	sp.Tokenize.EncodeMS = float64(time.Since(tEnc).Microseconds()) / 1000.0
+	effCtx := computeEffectiveCtx(len(promptIDs), opts.maxTokens, opts.maxCtx)
+
 	var runner *genRunner
 	if opts.draftModel != "" {
-		se, err := loadSpeculativeFromOpts(opts, false)
+		se, err := loadSpeculativeWithCtx(opts, false, effCtx, tok)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "ERROR: engine init failed: %v\n", err)
 			return 1
 		}
 		defer se.Close()
 		sp.Load = se.LoadProfile()
+		sp.Load.TokenizerBuildMS = tokMS
 		runner = &genRunner{eng: se.Target(), gen: se, maxTokens: opts.maxTokens}
 	} else {
-		modelPath, err := modelpath.Resolve(modelpath.Options{
-			Size:      opts.model,
-			ModelPath: opts.modelPath,
-			ModelDir:  opts.modelDir,
-		})
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
-			return 1
-		}
 		eng, err := engine.LoadModel(engine.Options{
 			ModelPath:  modelPath,
 			GPUSpec:    opts.gpu,
-			MaxContext: opts.maxCtx,
+			MaxContext: effCtx,
+			Tokenizer:  tok,
 		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "ERROR: engine init failed: %v\n", err)
@@ -478,14 +532,9 @@ func runStreamPlainStdin(ctx context.Context, opts cliOpts, prompt string, out i
 		}
 		defer eng.Close()
 		sp.Load = eng.LoadProfile()
+		sp.Load.TokenizerBuildMS = tokMS
 		runner = &genRunner{eng: eng, gen: eng, maxTokens: opts.maxTokens}
 	}
-
-	tEnc := time.Now()
-	promptIDs := runner.eng.Tokenizer.Encode(prompt, true)
-	sp.Tokenize.EncodeCalls = 1
-	sp.Tokenize.EncodeTokens = int64(len(promptIDs))
-	sp.Tokenize.EncodeMS = float64(time.Since(tEnc).Microseconds()) / 1000.0
 
 	translated, err := runner.generate(ctx, promptIDs, out, sp)
 	if err != nil {
