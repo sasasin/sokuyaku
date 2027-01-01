@@ -40,6 +40,10 @@ func cmdGate(args []string) int {
 			stepSpec{name: "vk", args: []string{"go", "test", "-v", "-count=1", "./internal/vk/..."}},
 			stepSpec{name: "spirv", args: []string{"go", "test", "-v", "-count=1", "./internal/spirv/..."}},
 			stepSpec{name: "gguf", args: []string{"go", "test", "-v", "-count=1", "./internal/gguf/..."}},
+			stepSpec{name: "tokenizer", args: []string{"go", "test", "-v", "-count=1", "./internal/tokenizer/..."}},
+			stepSpec{name: "quant", args: []string{"go", "test", "-v", "-count=1", "./internal/quant/..."}},
+			stepSpec{name: "oracle", args: []string{"go", "test", "-v", "-count=1", "./internal/oracle/..."}},
+			stepSpec{name: "engine", args: []string{"go", "test", "-v", "-count=1", "./internal/engine/..."}},
 		)
 	}
 	mode := "gate"
@@ -63,16 +67,10 @@ func cmdBench(args []string) int {
 		env = []string{"SOKUYAKU_GPUPROF=1"}
 	}
 	steps := []stepSpec{
-		{name: "short", args: []string{"go", "test", "-short", "-count=1", "./..."}, env: env},
+		{name: "bench_08b", args: []string{"go", "test", "-v", "-count=1", "-run", "TestBench08B", "./internal/engine/..."}, env: env},
 	}
 	if strings.EqualFold(mode, "bench-prof") {
-		if _, err := os.Stat(filepath.Join("internal", "engine")); err == nil {
-			steps = append(steps, stepSpec{
-				name: "engine_prof",
-				args: []string{"go", "test", "-v", "-count=1", "-run", "TestPipelineStaticStats", "./internal/engine/..."},
-				env:  env,
-			})
-		}
+		steps[0].env = append([]string{"SOKUYAKU_GPUPROF=1"}, env...)
 	}
 	return runSteps(mode, prof, steps)
 }

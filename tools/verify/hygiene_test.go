@@ -31,6 +31,7 @@ var bannedLegacyTerms = []string{
 var allowedProdEnvVars = map[string]string{
 	"SOKUYAKU_MODEL_DIR": "Directory containing Q4_K_M GGUF model files",
 	"SOKUYAKU_GPU":       "Vulkan GPU index or name substring override",
+	"SOKUYAKU_GPUPROF":   "Enable 10 ns Vulkan GPUProfiler when set to 1",
 	"HF_HOME":            "Hugging Face cache base directory",
 }
 

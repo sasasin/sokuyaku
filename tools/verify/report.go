@@ -36,7 +36,7 @@ type benchMetrics struct {
 var (
 	reBenchResult = regexp.MustCompile(`\[BENCH_RESULT\]\s+(.+)`)
 	reOracleCheck = regexp.MustCompile(`\[ORACLE_CHECK\]\s+(.+)`)
-	reOverflow    = regexp.MustCompile(`Overflow=(true|false)`)
+	reOverflow    = regexp.MustCompile(`(?:^|\|\s*)Overflow=(true|false)`)
 	reFatalError  = regexp.MustCompile(`^fatal error:\s*(.+)$`)
 	reSignalCrash = regexp.MustCompile(`^\[signal\s+(SIG[A-Z0-9]+):[^\]]*\]`)
 )
