@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -253,5 +255,59 @@ func TestTranslateCLISpeculative2BAnd8BExactMatch(t *testing.T) {
 			}
 			t.Logf("[CLI_SPEC] target=%s exact_match=true base_wall=%s spec_wall=%s (includes model load)", model, baseDur.Round(time.Millisecond), specDur.Round(time.Millisecond))
 		})
+	}
+}
+
+func TestTranslateCLI64ChunkPDFScaling08B(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires Vulkan GPU and 0.8b model")
+	}
+	var enTexts []string
+	for _, c := range benchdata.Corpus() {
+		if strings.HasPrefix(c.ID, "en_ja_") {
+			enTexts = append(enTexts, c.SourceText)
+		}
+	}
+	if len(enTexts) == 0 {
+		t.Fatal("no en_ja_* entries in benchdata.Corpus()")
+	}
+	pages := make([]string, 64)
+	for i := range pages {
+		pages[i] = enTexts[i%len(enTexts)]
+	}
+	tmpDir := t.TempDir()
+	pdfPath := filepath.Join(tmpDir, "doc64.pdf")
+	if err := os.WriteFile(pdfPath, buildMultiPageTestPDF(pages), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var baseOut []byte
+	var baseMS float64
+	for _, b := range []int{1, 8, 16, 32, 64} {
+		outPath := filepath.Join(tmpDir, fmt.Sprintf("out_%d.md", b))
+		opts, err := parseArgs([]string{
+			"--model", "0.8b", "--from", "en", "--to", "ja", "--form", "plain",
+			"--max-tokens", "64", "--max-batch", strconv.Itoa(b), "-o", outPath, pdfPath,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stdout bytes.Buffer
+		t0 := time.Now()
+		if code := runTranslate(opts, strings.NewReader(""), &stdout); code != 0 {
+			t.Fatalf("runTranslate B=%d exited %d", b, code)
+		}
+		wallMS := float64(time.Since(t0).Microseconds()) / 1000.0
+		got, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if b == 1 {
+			baseOut = got
+			baseMS = wallMS
+		} else if !bytes.Equal(got, baseOut) {
+			t.Fatalf("64-chunk PDF output mismatch at B=%d vs B=1 (got=%dB want=%dB)", b, len(got), len(baseOut))
+		}
+		t.Logf("[PDF_64CHUNK_08B] B=%d wall_ms=%.2f speedup=%.2fx", b, wallMS, baseMS/wallMS)
 	}
 }
