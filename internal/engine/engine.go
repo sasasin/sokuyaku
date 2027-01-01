@@ -196,50 +196,76 @@ func LoadModel(opts Options) (*Engine, error) {
 	}
 	e.loadProf.ModelOpenMS = float64(time.Since(t0).Microseconds()) / 1000.0
 
-	tTok := time.Now()
-	e.Tokenizer, err = tokenizer.LoadFromGGUF(gf)
-	if err != nil {
+	type tokResult struct {
+		tok *tokenizer.Tokenizer
+		ms  float64
+		err error
+	}
+	tokCh := make(chan tokResult, 1)
+	go func() {
+		tTok := time.Now()
+		tok, tErr := tokenizer.LoadFromGGUF(gf)
+		tokCh <- tokResult{tok: tok, ms: float64(time.Since(tTok).Microseconds()) / 1000.0, err: tErr}
+	}()
+	tokDone := false
+	waitTok := func() error {
+		if tokDone {
+			return nil
+		}
+		tokDone = true
+		tr := <-tokCh
+		e.loadProf.TokenizerBuildMS = tr.ms
+		if tr.err != nil {
+			return tr.err
+		}
+		e.Tokenizer = tr.tok
+		return nil
+	}
+	fail := func(err error) (*Engine, error) {
+		_ = waitTok()
 		e.Close()
 		return nil, err
 	}
-	e.loadProf.TokenizerBuildMS = float64(time.Since(tTok).Microseconds()) / 1000.0
+	if err := e.initLoadGPU(opts, gf); err != nil {
+		return fail(err)
+	}
+	if err := waitTok(); err != nil {
+		e.Close()
+		return nil, err
+	}
+	e.loadProf.TotalMS = float64(time.Since(t0).Microseconds()) / 1000.0
+	return e, nil
+}
 
+func (e *Engine) initLoadGPU(opts Options, gf *gguf.File) error {
 	gpuSpec := opts.GPUSpec
 	if gpuSpec == "" {
 		gpuSpec = os.Getenv("SOKUYAKU_GPU")
 	}
+	var err error
 	e.ctx, err = vk.NewContextWithGPU(gpuSpec)
 	if err != nil {
-		e.Close()
-		return nil, err
+		return err
 	}
-	e.pool, err = e.ctx.CreateCommandPool()
-	if err != nil {
-		e.Close()
-		return nil, err
+	if e.pool, err = e.ctx.CreateCommandPool(); err != nil {
+		return err
 	}
-	e.cb, err = e.ctx.AllocCommandBuffer(e.pool)
-	if err != nil {
-		e.Close()
-		return nil, err
+	if e.cb, err = e.ctx.AllocCommandBuffer(e.pool); err != nil {
+		return err
 	}
-
 	if resolveGPUProfOpt(opts.EnableGPUProf) {
 		e.ctx.SetCapturePipelineStats(true)
 		gp, err := NewGPUProfiler(e.ctx, 65536)
 		if err != nil {
-			e.Close()
-			return nil, err
+			return err
 		}
 		e.gpuProf = gp
 		e.ctx.Hook = gp
 	}
 
 	tPipe := time.Now()
-	e.pipes, err = NewPipelines(e.ctx)
-	if err != nil {
-		e.Close()
-		return nil, err
+	if e.pipes, err = NewPipelines(e.ctx); err != nil {
+		return err
 	}
 	e.loadProf.PipelineBuildMS = float64(time.Since(tPipe).Microseconds()) / 1000.0
 
@@ -247,46 +273,36 @@ func LoadModel(opts Options) (*Engine, error) {
 	var tmap map[string]gpuTensor
 	e.weights, tmap, e.rope, e.loadProf.ModelBytes, err = buildAndUploadWeights(e.ctx, e.pool, e.pipes, gf, e.Config, e.MaxCtx)
 	if err != nil {
-		e.Close()
-		return nil, err
+		return err
 	}
 	e.tokEmbd = tmap["token_embd.weight"]
 	e.outNorm = tmap["output_norm.weight"].bda
 	e.output = tmap["output.weight"]
 
 	kvBytes := calcKVBytes(e.Config, e.MaxCtx, e.MaxBatch)
-	e.kvBuf, err = e.ctx.CreateBuffer(kvBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0)
-	if err != nil {
-		e.Close()
-		return nil, fmt.Errorf("alloc KV cache (%d bytes): %w", kvBytes, err)
+	if e.kvBuf, err = e.ctx.CreateBuffer(kvBytes, vk.BufUsageStorage|vk.BufUsageBDA, vk.MemPropDeviceLocal, 0); err != nil {
+		return fmt.Errorf("alloc KV cache (%d bytes): %w", kvBytes, err)
 	}
 	e.layers, _ = assembleLayers(e.Config, tmap, e.kvBuf.BDA, e.MaxCtx, e.MaxBatch)
 
-	e.scratch, err = allocScratch(e.ctx, e.Config, e.MaxBatch)
-	if err != nil {
-		e.Close()
-		return nil, err
+	if e.scratch, err = allocScratch(e.ctx, e.Config, e.MaxBatch); err != nil {
+		return err
 	}
 	if opts.EnablePrefixCache {
-		e.prefixCache, err = newPrefixCache(e.ctx, e.Config)
-		if err != nil {
-			e.Close()
-			return nil, err
+		if e.prefixCache, err = newPrefixCache(e.ctx, e.Config); err != nil {
+			return err
 		}
 	}
 	if e.gpuProf == nil {
-		e.decodeCB, err = e.ctx.AllocCommandBuffer(e.pool)
-		if err != nil {
-			e.Close()
-			return nil, err
+		if e.decodeCB, err = e.ctx.AllocCommandBuffer(e.pool); err != nil {
+			return err
 		}
 		if err := e.prerecordDecodeCB(); err != nil {
-			e.Close()
-			return nil, err
+			return err
 		}
 	}
 	e.loadProf.WeightUploadMS = float64(time.Since(tUp).Microseconds()) / 1000.0
-	return e, nil
+	return nil
 }
 
 // HasCoopMat reports whether FP16 Cooperative Matrix prefill pipelines are active.

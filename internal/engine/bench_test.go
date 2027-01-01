@@ -102,7 +102,10 @@ func runModelBench(t *testing.T, size string, b8MaxToks int) {
 	defer eng.Close()
 
 	lp := eng.LoadProfile()
-	loadMS := lp.ModelOpenMS + lp.TokenizerBuildMS + lp.PipelineBuildMS + lp.WeightUploadMS
+	loadMS := lp.TotalMS
+	if loadMS <= 0 {
+		loadMS = lp.ModelOpenMS + lp.TokenizerBuildMS + lp.PipelineBuildMS + lp.WeightUploadMS
+	}
 
 	g := loadGolden08B(t)
 	longCase := g.Entries[4] // en_ja_long (146 prompt toks, ~144 gen toks)
