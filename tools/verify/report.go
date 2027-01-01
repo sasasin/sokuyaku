@@ -271,12 +271,16 @@ func formatDiff(baseDir, curDir string) (string, error) {
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "Diff: %s (%s) -> %s (%s)\n", filepath.Base(baseDir), bMeta.GitCommit, filepath.Base(curDir), cMeta.GitCommit)
-	for _, k := range []string{"load_ms", "prefill_tps", "decode_tps_b1", "decode_tps_b8", "ttft_ms"} {
+	for _, k := range []string{
+		"load_ms", "prefill_tps", "prefill_512_tps", "prefill_2048_tps",
+		"decode_tps_b1", "decode_tps_b8", "ttft_ms",
+		"b8_wall_ms", "b8_agg_decode_tps", "b8_uniform_decode_tps", "b8_avg_ttft_ms",
+	} {
 		bv, bok := bm.Custom[k]
 		cv, cok := cm.Custom[k]
 		if bok && cok && bv > 0 {
 			pct := 100.0 * (cv - bv) / bv
-			fmt.Fprintf(&b, "  %-15s %.2f -> %.2f (%+.1f%%)\n", k+":", bv, cv, pct)
+			fmt.Fprintf(&b, "  %-23s %.2f -> %.2f (%+.1f%%)\n", k+":", bv, cv, pct)
 		}
 	}
 	return b.String(), nil

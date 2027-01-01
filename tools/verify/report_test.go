@@ -54,7 +54,7 @@ func TestParseMetricsAndSummary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("formatDiff: %v", err)
 	}
-	if !strings.Contains(diff, "decode_tps_b8:  1200.00 -> 1200.00 (+0.0%)") {
+	if !strings.Contains(diff, "decode_tps_b8:") || !strings.Contains(diff, "1200.00 -> 1200.00 (+0.0%)") {
 		t.Errorf("unexpected diff output:\n%s", diff)
 	}
 }
