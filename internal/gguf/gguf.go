@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"sync"
 	"syscall"
 )
 
@@ -153,8 +154,9 @@ type File struct {
 	Tensors    []*TensorInfo
 	TensorMap  map[string]*TensorInfo
 
-	f    *os.File
-	mmap []byte
+	f          *os.File
+	mmap       []byte
+	prefetchWG sync.WaitGroup
 }
 
 // OpenOptions configures GGUF file parsing and memory mapping.
@@ -311,11 +313,25 @@ func Open(path string, opts OpenOptions) (*File, error) {
 	return gf, nil
 }
 
+// StartPrefetch triggers background MADV_WILLNEED readahead on the mapped file.
+func (gf *File) StartPrefetch() {
+	if gf == nil || len(gf.mmap) == 0 {
+		return
+	}
+	mm := gf.mmap
+	gf.prefetchWG.Add(1)
+	go func() {
+		defer gf.prefetchWG.Done()
+		_ = syscall.Madvise(mm, syscall.MADV_WILLNEED)
+	}()
+}
+
 // Close unmaps any active mmap view and closes the underlying file.
 func (gf *File) Close() error {
 	if gf == nil {
 		return nil
 	}
+	gf.prefetchWG.Wait()
 	if gf.mmap != nil {
 		_ = syscall.Munmap(gf.mmap)
 		gf.mmap = nil

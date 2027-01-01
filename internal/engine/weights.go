@@ -3,6 +3,8 @@ package engine
 import (
 	"fmt"
 	"math"
+	"runtime"
+	"sync"
 	"unsafe"
 
 	"github.com/sasasin/sokuyaku/internal/gguf"
@@ -167,13 +169,276 @@ type repackBatchJob struct {
 	typ    gguf.TensorType
 }
 
-type uploadCtx struct {
-	ctx     *vk.Context
-	cb      *vk.CommandBuffer
-	pipes   *Pipelines
-	staging *vk.Buffer
-	stgDst  []byte
-	devBuf  *vk.Buffer
+type asyncUploader struct {
+	ctx        *vk.Context
+	pipes      *Pipelines
+	devBuf     *vk.Buffer
+	stagingCap uint64
+	staging    [2]*vk.Buffer
+	stgDst     [2][]byte
+	cb         [2]*vk.CommandBuffer
+	slotSig    [2]uint64
+	slot       int
+}
+
+func createHostUploadBuffer(ctx *vk.Context, size uint64, usage uint32) (*vk.Buffer, error) {
+	// Prefer ReBAR VRAM (DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT) to bypass slow GTT->VRAM copies.
+	if buf, err := ctx.CreateBuffer(size, usage, vk.MemPropDeviceLocal|vk.MemPropHostVisible|vk.MemPropHostCoherent, 0); err == nil {
+		return buf, nil
+	}
+	return ctx.CreateBuffer(size, usage, vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+}
+
+func parallelCopy(dst, src []byte) {
+	if len(src) < 1<<20 {
+		copy(dst, src)
+		return
+	}
+	workers := min(8, max(2, runtime.GOMAXPROCS(0)/2))
+	chunk := (len(src)/workers + 4095) &^ 4095
+	if chunk <= 0 || chunk >= len(src) {
+		copy(dst, src)
+		return
+	}
+	var wg sync.WaitGroup
+	for start := 0; start < len(src); start += chunk {
+		end := min(start+chunk, len(src))
+		wg.Add(1)
+		go func(s, e int) {
+			defer wg.Done()
+			copy(dst[s:e], src[s:e])
+		}(start, end)
+	}
+	wg.Wait()
+}
+
+func newAsyncUploader(ctx *vk.Context, pool *vk.CommandPool, pipes *Pipelines, devBuf *vk.Buffer, stagingCap uint64) (*asyncUploader, error) {
+	u := &asyncUploader{ctx: ctx, pipes: pipes, devBuf: devBuf, stagingCap: stagingCap}
+	for s := range 2 {
+		buf, err := createHostUploadBuffer(ctx, stagingCap, vk.BufUsageTransferSrc|vk.BufUsageStorage|vk.BufUsageBDA)
+		if err != nil {
+			u.close()
+			return nil, fmt.Errorf("create staging[%d] buffer (%d bytes): %w", s, stagingCap, err)
+		}
+		u.staging[s] = buf
+		sp, err := ctx.MapBuffer(buf)
+		if err != nil {
+			u.close()
+			return nil, err
+		}
+		u.stgDst[s] = unsafe.Slice((*byte)(sp), stagingCap)
+		cb, err := ctx.AllocCommandBuffer(pool)
+		if err != nil {
+			u.close()
+			return nil, err
+		}
+		u.cb[s] = cb
+	}
+	return u, nil
+}
+
+func (u *asyncUploader) waitSlot(s int) error {
+	if u.slotSig[s] == 0 {
+		return nil
+	}
+	err := u.ctx.WaitTimeline(0, u.slotSig[s])
+	u.slotSig[s] = 0
+	return err
+}
+
+func (u *asyncUploader) waitAll() error {
+	if err := u.waitSlot(0); err != nil {
+		_ = u.waitSlot(1)
+		return err
+	}
+	return u.waitSlot(1)
+}
+
+func (u *asyncUploader) submitSlot(s int) error {
+	sig, err := u.ctx.SubmitAsync(0, u.cb[s])
+	if err != nil {
+		return err
+	}
+	u.slotSig[s] = sig
+	return nil
+}
+
+func (u *asyncUploader) close() {
+	_ = u.waitAll()
+	for s := range 2 {
+		if u.staging[s] != nil {
+			u.ctx.DestroyBuffer(u.staging[s])
+			u.staging[s] = nil
+		}
+	}
+}
+
+func (u *asyncUploader) submitCopyBatch(dstBuf *vk.Buffer, s int, copies [][3]uint64) error {
+	if len(copies) == 0 {
+		return nil
+	}
+	if err := u.ctx.BeginCmd(u.cb[s], vk.CmdUsageOneTime); err != nil {
+		return err
+	}
+	for _, c := range copies {
+		u.ctx.CmdCopyBuffer(u.cb[s], u.staging[s], c[0], dstBuf, c[1], c[2])
+	}
+	u.ctx.CmdBarrierAll(u.cb[s])
+	if err := u.ctx.EndCmd(u.cb[s]); err != nil {
+		return err
+	}
+	return u.submitSlot(s)
+}
+
+func (u *asyncUploader) copyItemsAsync(dstBuf *vk.Buffer, items []uploadItem) error {
+	var used uint64
+	var pending [][3]uint64
+	slotReady := false
+
+	flush := func() error {
+		if len(pending) == 0 {
+			return nil
+		}
+		if err := u.submitCopyBatch(dstBuf, u.slot, pending); err != nil {
+			return err
+		}
+		pending = pending[:0]
+		used = 0
+		slotReady = false
+		u.slot ^= 1
+		return nil
+	}
+
+	for _, it := range items {
+		for copied := uint64(0); copied < uint64(len(it.raw)); {
+			if used == u.stagingCap {
+				if err := flush(); err != nil {
+					return err
+				}
+			}
+			if !slotReady {
+				if err := u.waitSlot(u.slot); err != nil {
+					return err
+				}
+				slotReady = true
+			}
+			n := min(u.stagingCap-used, uint64(len(it.raw))-copied)
+			parallelCopy(u.stgDst[u.slot][used:used+n], it.raw[copied:copied+n])
+			pending = append(pending, [3]uint64{used, it.off + copied, n})
+			used += n
+			copied += n
+		}
+	}
+	return flush()
+}
+
+func (u *asyncUploader) recordRepackJobs(cb *vk.CommandBuffer, srcBDA uint64, jobs []repackBatchJob) {
+	for _, j := range jobs {
+		pc := spirv.RepackSoAPC{AddrSrc: srcBDA + j.srcOff, AddrDst: u.devBuf.BDA + j.dstOff, NSB: j.nsb}
+		pipe := u.pipes.repackQ4KSoA
+		if j.typ == gguf.TypeQ6_K {
+			pipe = u.pipes.repackQ6KSoA
+		}
+		u.ctx.CmdBindDispatch(cb, pipe, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), [3]uint32{(j.nsb + 3) / 4, 1, 1})
+	}
+}
+
+func (u *asyncUploader) flushSmallRepack(batch []uploadItem, jobs []repackBatchJob) error {
+	if len(jobs) == 0 {
+		return nil
+	}
+	s := u.slot
+	if err := u.waitSlot(s); err != nil {
+		return err
+	}
+	for i, it := range batch {
+		off := jobs[i].srcOff
+		parallelCopy(u.stgDst[s][off:off+uint64(len(it.raw))], it.raw)
+	}
+	if err := u.ctx.BeginCmd(u.cb[s], vk.CmdUsageOneTime); err != nil {
+		return err
+	}
+	u.recordRepackJobs(u.cb[s], u.staging[s].BDA, jobs)
+	u.ctx.CmdBarrierAll(u.cb[s])
+	if err := u.ctx.EndCmd(u.cb[s]); err != nil {
+		return err
+	}
+	if err := u.submitSlot(s); err != nil {
+		return err
+	}
+	u.slot ^= 1
+	return nil
+}
+
+func (u *asyncUploader) uploadOversizedRepack(it uploadItem) error {
+	need := align256(uint64(len(it.raw)))
+	bigTmp, err := createHostUploadBuffer(u.ctx, need, vk.BufUsageStorage|vk.BufUsageBDA)
+	if err != nil {
+		return fmt.Errorf("create oversized repack buffer (%d bytes): %w", need, err)
+	}
+	defer u.ctx.DestroyBuffer(bigTmp)
+
+	bp, err := u.ctx.MapBuffer(bigTmp)
+	if err != nil {
+		return err
+	}
+	parallelCopy(unsafe.Slice((*byte)(bp), len(it.raw)), it.raw)
+
+	s := u.slot
+	if err := u.waitSlot(s); err != nil {
+		return err
+	}
+	if err := u.ctx.BeginCmd(u.cb[s], vk.CmdUsageOneTime); err != nil {
+		return err
+	}
+	u.recordRepackJobs(u.cb[s], bigTmp.BDA, []repackBatchJob{{srcOff: 0, dstOff: it.off, nsb: it.nsb, typ: it.typ}})
+	u.ctx.CmdBarrierAll(u.cb[s])
+	if err := u.ctx.EndCmd(u.cb[s]); err != nil {
+		return err
+	}
+	if err := u.submitSlot(s); err != nil {
+		return err
+	}
+	return u.waitSlot(s)
+}
+
+func (u *asyncUploader) uploadRepackPipelined(items []uploadItem) error {
+	if len(items) == 0 {
+		return nil
+	}
+	var batch []uploadItem
+	var jobs []repackBatchJob
+	var used uint64
+	flushSmall := func() error {
+		if err := u.flushSmallRepack(batch, jobs); err != nil {
+			return err
+		}
+		batch = batch[:0]
+		jobs = jobs[:0]
+		used = 0
+		return nil
+	}
+	for _, it := range items {
+		need := align256(uint64(len(it.raw)))
+		if need > u.stagingCap {
+			if err := flushSmall(); err != nil {
+				return err
+			}
+			if err := u.uploadOversizedRepack(it); err != nil {
+				return err
+			}
+			continue
+		}
+		if used > 0 && used+need > u.stagingCap {
+			if err := flushSmall(); err != nil {
+				return err
+			}
+		}
+		batch = append(batch, it)
+		jobs = append(jobs, repackBatchJob{srcOff: used, dstOff: it.off, nsb: it.nsb, typ: it.typ})
+		used += need
+	}
+	return flushSmall()
 }
 
 func uploadAndRepackItems(ctx *vk.Context, pool *vk.CommandPool, pipes *Pipelines, items []uploadItem, total uint64) (*vk.Buffer, error) {
@@ -181,162 +446,35 @@ func uploadAndRepackItems(ctx *vk.Context, pool *vk.CommandPool, pipes *Pipeline
 	if err != nil {
 		return nil, fmt.Errorf("create weights VRAM buffer (%d bytes): %w", total, err)
 	}
-	const maxChunk uint64 = 64 << 20
-	stagingSize := min(total, maxChunk)
-	staging, err := ctx.CreateBuffer(stagingSize, vk.BufUsageTransferSrc, vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
-	if err != nil {
-		ctx.DestroyBuffer(devBuf)
-		return nil, fmt.Errorf("create staging buffer (%d bytes): %w", stagingSize, err)
-	}
-	defer ctx.DestroyBuffer(staging)
-
-	sp, err := ctx.MapBuffer(staging)
+	const maxChunk uint64 = 128 << 20
+	u, err := newAsyncUploader(ctx, pool, pipes, devBuf, min(total, maxChunk))
 	if err != nil {
 		ctx.DestroyBuffer(devBuf)
 		return nil, err
 	}
-	cb, err := ctx.AllocCommandBuffer(pool)
-	if err != nil {
-		ctx.DestroyBuffer(devBuf)
-		return nil, err
-	}
-	uc := &uploadCtx{ctx: ctx, cb: cb, pipes: pipes, staging: staging, stgDst: unsafe.Slice((*byte)(sp), stagingSize), devBuf: devBuf}
+	defer u.close()
 
 	var direct, repack []uploadItem
-	var maxRaw, totalRaw uint64
 	for _, it := range items {
 		if it.repack {
 			repack = append(repack, it)
-			n := align256(uint64(len(it.raw)))
-			totalRaw += n
-			if n > maxRaw {
-				maxRaw = n
-			}
 		} else {
 			direct = append(direct, it)
 		}
 	}
-	if err := copyItemsCoalesced(ctx, cb, staging, uc.stgDst, devBuf, direct); err != nil {
+	if err := u.copyItemsAsync(devBuf, direct); err != nil {
 		ctx.DestroyBuffer(devBuf)
 		return nil, err
 	}
-	if err := uploadRepackBatched(uc, repack, maxRaw, totalRaw); err != nil {
+	if err := u.uploadRepackPipelined(repack); err != nil {
+		ctx.DestroyBuffer(devBuf)
+		return nil, err
+	}
+	if err := u.waitAll(); err != nil {
 		ctx.DestroyBuffer(devBuf)
 		return nil, err
 	}
 	return devBuf, nil
-}
-
-func uploadRepackBatched(uc *uploadCtx, items []uploadItem, maxRaw, totalRaw uint64) error {
-	if len(items) == 0 {
-		return nil
-	}
-	tmpCap := min(totalRaw, max(maxRaw, uint64(128<<20)))
-	rawTmp, err := uc.ctx.CreateBuffer(tmpCap, vk.BufUsageStorage|vk.BufUsageBDA|vk.BufUsageTransferDst, vk.MemPropDeviceLocal, 0)
-	if err != nil {
-		return fmt.Errorf("create temp repack buffer (%d bytes): %w", tmpCap, err)
-	}
-	defer uc.ctx.DestroyBuffer(rawTmp)
-
-	var tmpItems []uploadItem
-	var jobs []repackBatchJob
-	var used uint64
-
-	flush := func() error {
-		if len(jobs) == 0 {
-			return nil
-		}
-		if err := copyItemsCoalesced(uc.ctx, uc.cb, uc.staging, uc.stgDst, rawTmp, tmpItems); err != nil {
-			return err
-		}
-		if err := dispatchRepackBatch(uc, rawTmp, jobs); err != nil {
-			return err
-		}
-		tmpItems = tmpItems[:0]
-		jobs = jobs[:0]
-		used = 0
-		return nil
-	}
-	for _, it := range items {
-		need := align256(uint64(len(it.raw)))
-		if used > 0 && used+need > tmpCap {
-			if err := flush(); err != nil {
-				return err
-			}
-		}
-		ti := it
-		ti.off = used
-		tmpItems = append(tmpItems, ti)
-		jobs = append(jobs, repackBatchJob{srcOff: used, dstOff: it.off, nsb: it.nsb, typ: it.typ})
-		used += need
-	}
-	return flush()
-}
-
-func dispatchRepackBatch(uc *uploadCtx, rawTmp *vk.Buffer, jobs []repackBatchJob) error {
-	if err := uc.ctx.BeginCmd(uc.cb, vk.CmdUsageOneTime); err != nil {
-		return err
-	}
-	for _, j := range jobs {
-		pc := spirv.RepackSoAPC{AddrSrc: rawTmp.BDA + j.srcOff, AddrDst: uc.devBuf.BDA + j.dstOff, NSB: j.nsb}
-		pipe := uc.pipes.repackQ4KSoA
-		if j.typ == gguf.TypeQ6_K {
-			pipe = uc.pipes.repackQ6KSoA
-		}
-		gx := (j.nsb + 3) / 4
-		uc.ctx.CmdBindDispatch(uc.cb, pipe, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), [3]uint32{gx, 1, 1})
-	}
-	uc.ctx.CmdBarrierAll(uc.cb)
-	if err := uc.ctx.EndCmd(uc.cb); err != nil {
-		return err
-	}
-	return uc.ctx.SubmitAndWait(0, uc.cb)
-}
-
-func flushStagingBatch(ctx *vk.Context, cb *vk.CommandBuffer, staging, devBuf *vk.Buffer, copies [][3]uint64) error {
-	if len(copies) == 0 {
-		return nil
-	}
-	if err := ctx.BeginCmd(cb, vk.CmdUsageOneTime); err != nil {
-		return err
-	}
-	for _, c := range copies {
-		ctx.CmdCopyBuffer(cb, staging, c[0], devBuf, c[1], c[2])
-	}
-	ctx.CmdBarrierAll(cb)
-	if err := ctx.EndCmd(cb); err != nil {
-		return err
-	}
-	return ctx.SubmitAndWait(0, cb)
-}
-
-func copyItemsCoalesced(ctx *vk.Context, cb *vk.CommandBuffer, staging *vk.Buffer, stagingSlice []byte, devBuf *vk.Buffer, items []uploadItem) error {
-	chunkCap := uint64(len(stagingSlice))
-	var used uint64
-	var pending [][3]uint64
-
-	flush := func() error {
-		err := flushStagingBatch(ctx, cb, staging, devBuf, pending)
-		pending = pending[:0]
-		used = 0
-		return err
-	}
-
-	for _, it := range items {
-		for copied := uint64(0); copied < uint64(len(it.raw)); {
-			if used == chunkCap {
-				if err := flush(); err != nil {
-					return err
-				}
-			}
-			n := min(chunkCap-used, uint64(len(it.raw))-copied)
-			copy(stagingSlice[used:used+n], it.raw[copied:copied+n])
-			pending = append(pending, [3]uint64{used, it.off + copied, n})
-			used += n
-			copied += n
-		}
-	}
-	return flush()
 }
 
 // swaKVCap reserves prefillMaxT headroom above the sliding window so a chunk's
