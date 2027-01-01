@@ -516,3 +516,21 @@ func TestSpeculativeBatchBackend16ConcurrentSSE08B(t *testing.T) {
 	t.Logf("[SERVER_SPEC_16WAY] model=0.8b->0.8b req=%d wall_ms=%.2f queue_wait_ms=%.2f cancelled=%d",
 		nReq, wallMS, queueWaitDelta, prof.Server.Cancelled)
 }
+
+func TestSSELengthFinishFlushesStopFilter(t *testing.T) {
+	tok := newMockTokenizer(t)
+	// "こんにちは" is 15 bytes, stop token "<|plamo:tag|>" holds back 12 bytes.
+	outIDs := tok.Encode("こんにちは", false)
+	srv := New(&mockBackend{tok: tok, outputs: outIDs, finish: "length"})
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	wantTxt, wantFin := postCompletionWithMax(t, ts.URL, "Hi", 5, false)
+	gotTxt, gotFin := postCompletionWithMax(t, ts.URL, "Hi", 5, true)
+	if wantFin != "length" || gotFin != "length" {
+		t.Fatalf("finish mismatch: json=%q sse=%q, want length", wantFin, gotFin)
+	}
+	if gotTxt != wantTxt || gotTxt != "こんにちは" {
+		t.Fatalf("SSE length flush lost trailing bytes: got=%q json=%q want=%q", gotTxt, wantTxt, "こんにちは")
+	}
+}
