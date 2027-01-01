@@ -48,6 +48,16 @@ uvx hf download pfnet/plamo-3-translate-8b-GGUF plamo-3-translate-8b-Q4_K_M.gguf
 ## 使い方
 
 ```bash
+# 標準入力から日本語へ翻訳（既定動作、翻訳元言語は自動検出）
+echo "The sensor did not respond within the timeout window." | sokuyaku
+
+# 言語・文体・モデルサイズ・出力ファイル指定
+echo "Hello world." | sokuyaku --model 2b --from en --to ja --form plain -o out.txt
+echo "こんにちは。" | sokuyaku --model 8b --to en --output out_en.txt
+
+# ステージ別プロファイル・pprof 出力
+echo "Hello world." | sokuyaku --profile --cpuprofile cpu.prof --memprofile mem.prof
+
 # HTTP サーバ常駐起動（sakutto Local server backend 互換）
 sokuyaku serve --model 0.8b --listen 127.0.0.1:8080
 
@@ -66,14 +76,26 @@ sokuyaku --version
 sokuyaku --help
 ```
 
+### `sakutto` との連携
+
+ブラウザ拡張 `sakutto` の Local server backend の接続先に `http://127.0.0.1:8080/v1` を指定し、`sokuyaku serve --model 0.8b` を起動しておきます。
+
 ### 主なオプション
 
 - `--model`: 使用するモデルサイズ（`0.8b` 既定 / `2b` / `8b`）
 - `--model-dir`: GGUF モデル探索ディレクトリ
 - `--model-path`: GGUF モデルファイルを直接指定
 - `--gpu`: 使用する Vulkan GPU（デバイス番号または名称の部分一致）
+- `--from`: 翻訳元言語コード（省略時は自動検出）
+- `--to`: 翻訳先言語コード（既定: `ja`）
+- `--form`: 日本語出力の文体（`plain` / `polite`）
+- `-o`, `--output`: 翻訳結果の出力先ファイルパス（省略時は標準出力）
+- `--max-tokens`: 最大生成トークン数（既定: `2048`）
 - `--listen`: `serve` の待受アドレス（既定: `127.0.0.1:8080`）
 - `--ctx`: 最大コンテキスト長（既定: `16384`）
+- `--profile`: 実行後にステージ別プロファイルを標準エラーへ出力
+- `--cpuprofile`: Go CPU プロファイル出力先（任意）
+- `--memprofile`: Go ヒーププロファイル出力先（任意）
 - `--pprof-addr`: `serve` 時に `net/http/pprof` を待ち受けるアドレス（任意）
 - `--record-env`: `doctor` 実行時に環境指紋を `verifylogs/last_verified_env.json` に記録
 - `--version`: バージョン表示

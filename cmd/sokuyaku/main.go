@@ -11,23 +11,32 @@ import (
 var version = "dev"
 
 type cliOpts struct {
-	subcmd    string
-	model     string
-	modelDir  string
-	modelPath string
-	gpu       string
-	listen    string
-	maxCtx    int
-	pprofAddr string
-	recordEnv bool
-	version   bool
-	help      bool
+	subcmd      string
+	model       string
+	modelDir    string
+	modelPath   string
+	gpu         string
+	listen      string
+	maxCtx      int
+	pprofAddr   string
+	from        string
+	to          string
+	form        string
+	output      string
+	maxTokens   int
+	showProfile bool
+	cpuProfile  string
+	memProfile  string
+	recordEnv   bool
+	version     bool
+	help        bool
 }
 
 func printUsage() {
 	fmt.Fprintf(os.Stderr, `使い方: sokuyaku [サブコマンド] [オプション]
 
 サブコマンド:
+  translate                標準入力のテキストを翻訳して標準出力またはファイルへ出力する（既定動作）
   serve                    raw POST /v1/completions 対応の HTTP サーバを常駐起動する（sakutto 互換）
   doctor                   Vulkan デバイス・Compute POST・モデル検出を確認する
 
@@ -36,13 +45,33 @@ func printUsage() {
   --model-dir PATH         GGUF モデルのあるディレクトリ（既定: SOKUYAKU_MODEL_DIR または HF キャッシュ自動探索）
   --model-path PATH        GGUF モデルファイルを直接指定する
   --gpu SPEC               使用する Vulkan GPU（デバイス番号または名称の部分一致。既定: SOKUYAKU_GPU または自動選択）
+  --from LANG              翻訳元言語コード（省略時は自動検出）
+  --to LANG                翻訳先言語コード（既定: ja）
+  --form STYLE             日本語出力の文体: plain | polite
+  -o, --output PATH        翻訳結果の出力先ファイルパス（省略時は標準出力）
+  --max-tokens N           最大生成トークン数（既定: 2048）
   --listen ADDR            serve の待受アドレス（既定: 127.0.0.1:8080）
   --ctx N                  最大コンテキスト長（既定: 16384）
+  --profile                実行後にステージ別プロファイルを標準エラーへ出力する
+  --cpuprofile PATH        Go CPU プロファイルを書き出すファイルパス（任意）
+  --memprofile PATH        Go ヒーププロファイルを書き出すファイルパス（任意）
   --pprof-addr ADDR        serve 時に net/http/pprof を待ち受けるアドレス（任意）
   --record-env             doctor 実行時に環境指紋を verifylogs/last_verified_env.json へ記録する
   --version                バージョン情報を表示して終了する
   -h, --help               このヘルプを表示して終了する
 `)
+}
+
+func parsePositiveInt(flagName string, getVal func() (string, error)) (int, error) {
+	raw, err := getVal()
+	if err != nil {
+		return 0, err
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("不正な %s 値: %s", flagName, raw)
+	}
+	return n, nil
 }
 
 func applyFlag(opts *cliOpts, name string, getVal func() (string, error)) error {
@@ -59,14 +88,23 @@ func applyFlag(opts *cliOpts, name string, getVal func() (string, error)) error 
 	case "--listen":
 		opts.listen, err = getVal()
 	case "--ctx":
-		var raw string
-		if raw, err = getVal(); err == nil {
-			var n int
-			if n, err = strconv.Atoi(raw); err != nil || n <= 0 {
-				return fmt.Errorf("不正な --ctx 値: %s", raw)
-			}
-			opts.maxCtx = n
-		}
+		opts.maxCtx, err = parsePositiveInt("--ctx", getVal)
+	case "--from":
+		opts.from, err = getVal()
+	case "--to":
+		opts.to, err = getVal()
+	case "--form":
+		opts.form, err = getVal()
+	case "-o", "--output":
+		opts.output, err = getVal()
+	case "--max-tokens":
+		opts.maxTokens, err = parsePositiveInt("--max-tokens", getVal)
+	case "--profile":
+		opts.showProfile = true
+	case "--cpuprofile":
+		opts.cpuProfile, err = getVal()
+	case "--memprofile":
+		opts.memProfile, err = getVal()
 	case "--pprof-addr":
 		opts.pprofAddr, err = getVal()
 	case "--record-env":
@@ -82,11 +120,17 @@ func applyFlag(opts *cliOpts, name string, getVal func() (string, error)) error 
 }
 
 func parseArgs(args []string) (cliOpts, error) {
-	opts := cliOpts{model: "0.8b", listen: "127.0.0.1:8080", maxCtx: 16384}
+	opts := cliOpts{
+		model:     "0.8b",
+		listen:    "127.0.0.1:8080",
+		maxCtx:    16384,
+		to:        "ja",
+		maxTokens: 2048,
+	}
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if !strings.HasPrefix(arg, "-") || arg == "-" {
-			if opts.subcmd == "" && (arg == "doctor" || arg == "serve") {
+			if opts.subcmd == "" && (arg == "doctor" || arg == "serve" || arg == "translate") {
 				opts.subcmd = arg
 				continue
 			}
@@ -131,8 +175,7 @@ func run(args []string) int {
 	case "serve":
 		return runServe(opts)
 	default:
-		printUsage()
-		return 0
+		return runTranslate(opts, os.Stdin, os.Stdout)
 	}
 }
 
