@@ -36,6 +36,7 @@ func allProdKernelCases() []prodKernelCase {
 		{"qk_norm_rope_kv_batch", BuildQKNormRoPEKVBatch, QKNormRoPEKVBatchPC{}},
 		{"attention_gqa_batch", BuildAttentionGQABatch, AttentionGQABatchPC{}},
 		{"swiglu_batch", BuildSwiGLUBatch, SwiGLUPC{}},
+		{"gate_up_swiglu_q4k_batch", BuildGateUpSwiGLUQ4KBatch, GateUpSwiGLUQ4KBatchPC{}},
 		{"argmax_stage1_batch", BuildArgmaxStage1Batch, ArgmaxStage1PC{}},
 		{"argmax_stage2_batch", BuildArgmaxStage2Batch, ArgmaxStage2PC{}},
 		{"coop_matmul_q4k", BuildCoopMatMulQ4K, CoopMatMulPC{}},

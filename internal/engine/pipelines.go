@@ -31,6 +31,7 @@ type Pipelines struct {
 	qkNormRoPEKVBatch       *vk.ComputePipeline
 	attentionGQABatch       *vk.ComputePipeline
 	swigluBatch             *vk.ComputePipeline
+	gateUpSwiGLUQ4KBatch    *vk.ComputePipeline
 	argmaxStage1Batch       *vk.ComputePipeline
 	argmaxStage2Batch       *vk.ComputePipeline
 	coopMatMulQ4K           *vk.ComputePipeline
@@ -227,6 +228,7 @@ func initPipelinesBatchAttnFFN(ctx *vk.Context, p *Pipelines) error {
 	var qkPC spirv.QKNormRoPEKVBatchPC
 	var attnPC spirv.AttentionGQABatchPC
 	var swiPC spirv.SwiGLUPC
+	var guSwiPC spirv.GateUpSwiGLUQ4KBatchPC
 	var a1PC spirv.ArgmaxStage1PC
 	var a2PC spirv.ArgmaxStage2PC
 
@@ -251,6 +253,13 @@ func initPipelinesBatchAttnFFN(ctx *vk.Context, p *Pipelines) error {
 	p.swigluBatch.Name = "swiglu_batch"
 	ctx.SetPipelineName(p.swigluBatch, "swiglu_batch")
 	p.named = append(p.named, p.swigluBatch)
+
+	if p.gateUpSwiGLUQ4KBatch, err = ctx.CreateComputePipeline(spirv.BuildGateUpSwiGLUQ4KBatch(), uint32(unsafe.Sizeof(guSwiPC)), 32); err != nil {
+		return fmt.Errorf("create gate_up_swiglu_q4k_batch: %w", err)
+	}
+	p.gateUpSwiGLUQ4KBatch.Name = "gate_up_swiglu_q4k_batch"
+	ctx.SetPipelineName(p.gateUpSwiGLUQ4KBatch, "gate_up_swiglu_q4k_batch")
+	p.named = append(p.named, p.gateUpSwiGLUQ4KBatch)
 
 	if p.argmaxStage1Batch, err = ctx.CreateComputePipeline(spirv.BuildArgmaxStage1Batch(), uint32(unsafe.Sizeof(a1PC)), 32); err != nil {
 		return fmt.Errorf("create argmax_stage1_batch: %w", err)
@@ -352,6 +361,7 @@ func (p *Pipelines) Close() {
 	p.qkNormRoPEKVBatch = nil
 	p.attentionGQABatch = nil
 	p.swigluBatch = nil
+	p.gateUpSwiGLUQ4KBatch = nil
 	p.argmaxStage1Batch = nil
 	p.argmaxStage2Batch = nil
 	p.coopMatMulQ4K = nil

@@ -54,27 +54,28 @@ type scratchBuffers struct {
 
 // Engine executes single-stream or batched (B=1..MaxBatch) PLaMo-3 Q4_K_M inference on Vulkan.
 type Engine struct {
-	Config      gguf.PLaMo3Config
-	Tokenizer   *tokenizer.Tokenizer
-	MaxCtx      int
-	MaxBatch    int
-	ctx         *vk.Context
-	pipes       *Pipelines
-	pool        *vk.CommandPool
-	cb          *vk.CommandBuffer
-	decodeCB    *vk.CommandBuffer
-	weights     *vk.Buffer
-	kvBuf       *vk.Buffer
-	scratch     scratchBuffers
-	tokEmbd     gpuTensor
-	outNorm     uint64
-	output      gpuTensor
-	layers      []gpuLayer
-	rope        ropeAddrs
-	prefixCache *prefixCache
-	gpuProf     *GPUProfiler
-	loadProf    profile.LoadProfile
-	gf          *gguf.File
+	Config        gguf.PLaMo3Config
+	Tokenizer     *tokenizer.Tokenizer
+	MaxCtx        int
+	MaxBatch      int
+	ctx           *vk.Context
+	pipes         *Pipelines
+	pool          *vk.CommandPool
+	cb            *vk.CommandBuffer
+	decodeCB      *vk.CommandBuffer
+	decodeBatchCB [MaxBatchLimit + 1]*vk.CommandBuffer
+	weights       *vk.Buffer
+	kvBuf         *vk.Buffer
+	scratch       scratchBuffers
+	tokEmbd       gpuTensor
+	outNorm       uint64
+	output        gpuTensor
+	layers        []gpuLayer
+	rope          ropeAddrs
+	prefixCache   *prefixCache
+	gpuProf       *GPUProfiler
+	loadProf      profile.LoadProfile
+	gf            *gguf.File
 }
 
 func resolveGPUProfOpt(opt bool) bool {
