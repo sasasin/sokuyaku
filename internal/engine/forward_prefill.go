@@ -200,6 +200,11 @@ func (e *Engine) recordRaggedHead(cb *vk.CommandBuffer, batchT, d uint32, head r
 }
 
 func (e *Engine) runRaggedChunk(items []BatchItem, head raggedHeadCfg, mode prefillAttnMode) ([]int32, error) {
+	if head.wantLogits {
+		if err := e.ensureHostLogit(max(uint32(head.numOutputs), 1)); err != nil {
+			return nil, err
+		}
+	}
 	batchT := e.fillBatchMeta(items)
 
 	cb := e.cb

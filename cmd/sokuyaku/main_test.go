@@ -59,6 +59,8 @@ func TestParseArgsAndRun(t *testing.T) {
 		{[]string{"--max-batch", "4"}, 4},
 		{[]string{"--max-batch", "8"}, 8},
 		{[]string{"--max-batch", "16"}, 16},
+		{[]string{"--max-batch", "32"}, 32},
+		{[]string{"--max-batch", "64"}, 64},
 		{[]string{"--max-batch=4"}, 4},
 	} {
 		got, err := parseArgs(tc.args)
@@ -66,7 +68,7 @@ func TestParseArgsAndRun(t *testing.T) {
 			t.Fatalf("parseArgs(%v) = (%d, %v), want (%d, nil)", tc.args, got.maxBatch, err, tc.want)
 		}
 	}
-	for _, bad := range []string{"0", "-1", "17", "abc"} {
+	for _, bad := range []string{"0", "-1", "65", "abc"} {
 		if _, err := parseArgs([]string{"--max-batch", bad}); err == nil {
 			t.Fatalf("expected error for --max-batch %s", bad)
 		}

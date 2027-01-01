@@ -18,7 +18,7 @@ func TestBatch1vsBatch8ExactMatch(t *testing.T) {
 	if err != nil {
 		t.Skipf("0.8b model not cached: %v", err)
 	}
-	eng, err := LoadModel(Options{ModelPath: modelPath, MaxContext: 4096, MaxBatch: MaxBatchLimit})
+	eng, err := LoadModel(Options{ModelPath: modelPath, MaxContext: 4096, MaxBatch: 16})
 	if err != nil {
 		t.Fatalf("LoadModel: %v", err)
 	}
@@ -74,7 +74,7 @@ func TestBatch1vsBatch16ExactMatch(t *testing.T) {
 	if err != nil {
 		t.Skipf("0.8b model not cached: %v", err)
 	}
-	eng, err := LoadModel(Options{ModelPath: modelPath, MaxContext: 4096, MaxBatch: MaxBatchLimit})
+	eng, err := LoadModel(Options{ModelPath: modelPath, MaxContext: 4096, MaxBatch: 16})
 	if err != nil {
 		t.Fatalf("LoadModel: %v", err)
 	}
@@ -119,7 +119,7 @@ func TestAttentionGQAGroupedLongContext08B(t *testing.T) {
 	if err != nil {
 		t.Skipf("0.8b model not cached: %v", err)
 	}
-	eng, err := LoadModel(Options{ModelPath: modelPath, MaxContext: 4096, MaxBatch: MaxBatchLimit})
+	eng, err := LoadModel(Options{ModelPath: modelPath, MaxContext: 4096, MaxBatch: 16})
 	if err != nil {
 		t.Fatalf("LoadModel: %v", err)
 	}
@@ -181,7 +181,7 @@ func TestChunkedPrefillMixedExactMatch08B(t *testing.T) {
 	if err != nil {
 		t.Skipf("0.8b model not cached: %v", err)
 	}
-	eng, err := LoadModel(Options{ModelPath: modelPath, MaxContext: 4096, MaxBatch: MaxBatchLimit, EnablePrefixCache: true})
+	eng, err := LoadModel(Options{ModelPath: modelPath, MaxContext: 4096, MaxBatch: 16, EnablePrefixCache: true})
 	if err != nil {
 		t.Fatalf("LoadModel: %v", err)
 	}
@@ -306,7 +306,7 @@ func TestBatchSchedulerGenerateAll(t *testing.T) {
 	if err != nil {
 		t.Skipf("0.8b model not cached: %v", err)
 	}
-	eng, err := LoadModel(Options{ModelPath: modelPath, MaxContext: 4096, MaxBatch: MaxBatchLimit})
+	eng, err := LoadModel(Options{ModelPath: modelPath, MaxContext: 4096, MaxBatch: 16})
 	if err != nil {
 		t.Fatalf("LoadModel: %v", err)
 	}
@@ -358,5 +358,86 @@ func TestBatchSchedulerGenerateAll(t *testing.T) {
 	}
 	if _, err := sched.GenerateAll(ctx, cancelReqs); err == nil {
 		t.Fatal("expected cancellation error from GenerateAll")
+	}
+}
+
+func TestBatch1vsBatch32And64ExactMatch(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU large-batch parity test in -short mode")
+	}
+	modelPath, err := modelpath.Resolve(modelpath.Options{Size: "0.8b"})
+	if err != nil {
+		t.Skipf("0.8b model not cached: %v", err)
+	}
+	eng, err := LoadModel(Options{ModelPath: modelPath, MaxContext: 2048, MaxBatch: MaxBatchLimit})
+	if err != nil {
+		t.Fatalf("LoadModel: %v", err)
+	}
+	defer eng.Close()
+
+	g := loadGolden08B(t)
+	base := g.Entries[:8]
+	want := make([][]int32, len(base))
+	for i, tc := range base {
+		res, err := eng.Generate(context.Background(), GenerateRequest{PromptIDs: tc.TokenIDs, MaxTokens: 48})
+		if err != nil {
+			t.Fatalf("B=1 [%s]: %v", tc.ID, err)
+		}
+		want[i] = res.Tokens
+	}
+
+	sched := NewBatchScheduler(eng)
+	defer sched.Close()
+
+	for _, nSeq := range []int{17, 32, 64} {
+		reqs := make([]GenerateRequest, nSeq)
+		for i := range nSeq {
+			reqs[i] = GenerateRequest{PromptIDs: base[i%len(base)].TokenIDs, MaxTokens: 48}
+		}
+		got, err := sched.GenerateAll(context.Background(), reqs)
+		if err != nil {
+			t.Fatalf("GenerateAll B=%d: %v", nSeq, err)
+		}
+		for i := range nSeq {
+			if !slices.Equal(got[i].Tokens, want[i%len(base)]) {
+				t.Fatalf("B=%d [%d/%s] mismatch vs B=1:\n  got =%v\n  want=%v", nSeq, i, base[i%len(base)].ID, got[i].Tokens, want[i%len(base)])
+			}
+		}
+		t.Logf("B=1 vs B=%d exact token-for-token match across %d concurrent sequences", nSeq, nSeq)
+	}
+
+	longCase := g.Entries[4]
+	uniToks := 32
+	if eng.GPUProfiler() != nil {
+		uniToks = 16
+	}
+	for _, nSeq := range []int{32, 64} {
+		reqs := make([]GenerateRequest, nSeq)
+		for i := range nSeq {
+			reqs[i] = GenerateRequest{PromptIDs: longCase.TokenIDs, MaxTokens: uniToks}
+		}
+		if gp := eng.GPUProfiler(); gp != nil {
+			gp.Reset()
+		}
+		t0 := time.Now()
+		res, err := sched.GenerateAll(context.Background(), reqs)
+		wallMS := float64(time.Since(t0).Microseconds()) / 1000.0
+		if err != nil {
+			t.Fatalf("uniform B=%d: %v", nSeq, err)
+		}
+		var totalGen int
+		for _, r := range res {
+			totalGen += len(r.Tokens)
+		}
+		uniTPS := float64(totalGen) * 1000.0 / wallMS
+		t.Logf("[LARGE_BATCH_08B] B=%d wall_ms=%.2f uni_tps=%.2f gen=%d", nSeq, wallMS, uniTPS, totalGen)
+		if gp := eng.GPUProfiler(); gp != nil {
+			gp.SetWallMS(wallMS)
+			label := "0.8b B=32 uniform"
+			if nSeq == 64 {
+				label = "0.8b B=64 uniform"
+			}
+			t.Logf("\n%s", gp.FormatSummary(label, 16))
+		}
 	}
 }

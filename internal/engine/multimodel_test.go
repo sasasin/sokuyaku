@@ -73,7 +73,7 @@ func runModelFullGate(t *testing.T, size string) {
 	if err != nil {
 		t.Skipf("%s model not cached: %v", size, err)
 	}
-	eng, err := LoadModel(Options{ModelPath: modelPath, MaxContext: 4096, MaxBatch: MaxBatchLimit, EnablePrefixCache: true})
+	eng, err := LoadModel(Options{ModelPath: modelPath, MaxContext: 4096, MaxBatch: 16, EnablePrefixCache: true})
 	if err != nil {
 		t.Fatalf("LoadModel(%s): %v", size, err)
 	}
