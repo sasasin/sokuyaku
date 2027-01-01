@@ -173,6 +173,91 @@ func TestAttentionGQAGroupedLongContext08B(t *testing.T) {
 	t.Logf("[ATTN_GQA_LONG] model=0.8b pos=2048 B=16 step_us=%.1f (exact match across %d slots)", stepUS, nSeq)
 }
 
+func TestChunkedPrefillMixedExactMatch08B(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping mixed chunked prefill GPU test in -short mode")
+	}
+	modelPath, err := modelpath.Resolve(modelpath.Options{Size: "0.8b"})
+	if err != nil {
+		t.Skipf("0.8b model not cached: %v", err)
+	}
+	eng, err := LoadModel(Options{ModelPath: modelPath, MaxContext: 4096, MaxBatch: MaxBatchLimit, EnablePrefixCache: true})
+	if err != nil {
+		t.Fatalf("LoadModel: %v", err)
+	}
+	defer eng.Close()
+
+	g := loadGolden08B(t)
+	longPrompt := makeRepeatedPrompt(g.Entries[4].TokenIDs, 600)
+	prompts := [][]int32{
+		g.Entries[1].TokenIDs,
+		g.Entries[4].TokenIDs,
+		longPrompt,
+		g.Entries[2].TokenIDs,
+	}
+	want := make([][]int32, len(prompts))
+	for i, p := range prompts {
+		res, err := eng.Generate(context.Background(), GenerateRequest{PromptIDs: p, MaxTokens: 32})
+		if err != nil {
+			t.Fatalf("B=1 [%d]: %v", i, err)
+		}
+		want[i] = res.Tokens
+	}
+
+	sched := NewBatchScheduler(eng)
+	defer sched.Close()
+
+	started := make(chan struct{})
+	longDone := make(chan struct{})
+	var longRes *GenerateResult
+	var longErr error
+	var wg sync.WaitGroup
+	var once sync.Once
+	resCh := make([]*GenerateResult, len(prompts))
+	errCh := make([]error, len(prompts))
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		resCh[0], errCh[0] = sched.Generate(context.Background(), GenerateRequest{
+			PromptIDs: prompts[0],
+			MaxTokens: 32,
+			OnToken: func(_ int32) bool {
+				once.Do(func() { close(started) })
+				return true
+			},
+		})
+	}()
+
+	<-started
+	for i := 1; i < len(prompts); i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			res, err := sched.Generate(context.Background(), GenerateRequest{PromptIDs: prompts[idx], MaxTokens: 32})
+			if idx == 2 {
+				longRes, longErr = res, err
+				close(longDone)
+			}
+			resCh[idx], errCh[idx] = res, err
+		}(i)
+	}
+	wg.Wait()
+	<-longDone
+	if longErr != nil || longRes == nil {
+		t.Fatalf("long prompt failed: %v", longErr)
+	}
+	for i := range prompts {
+		if errCh[i] != nil {
+			t.Fatalf("mixed [%d]: %v", i, errCh[i])
+		}
+		if !slices.Equal(resCh[i].Tokens, want[i]) {
+			t.Fatalf("mixed [%d] mismatch vs B=1:\n  got =%v\n  want=%v", i, resCh[i].Tokens, want[i])
+		}
+	}
+	t.Logf("chunked prefill mixed exact match across %d concurrent requests (including 600-tok > prefillMaxT)", len(prompts))
+}
+
 func TestBatchSchedulerCancellation(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping GPU batch cancel test in -short mode")
