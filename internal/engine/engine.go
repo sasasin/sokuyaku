@@ -197,6 +197,7 @@ func LoadModel(opts Options) (*Engine, error) {
 		return nil, err
 	}
 	e.gf = gf
+	gf.StartPrefetch()
 	e.Config, err = gguf.ExtractPLaMo3Config(gf)
 	if err != nil {
 		e.Close()
