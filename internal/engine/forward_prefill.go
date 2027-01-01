@@ -25,7 +25,13 @@ func (e *Engine) recordCoopMatMul(cb *vk.CommandBuffer, w gpuTensor, xBDA, yBDA 
 	}
 }
 
-func (e *Engine) recordLayerPrefill(cb *vk.CommandBuffer, lw *gpuLayer, nextNorm uint64, batchT uint32) error {
+type prefillAttnMode struct {
+	contiguous bool
+	startPos   uint32
+	slot       uint32
+}
+
+func (e *Engine) recordLayerPrefill(cb *vk.CommandBuffer, lw *gpuLayer, nextNorm uint64, batchT uint32, mode prefillAttnMode) error {
 	cfg := e.Config
 	eps := float32(cfg.RMSNormEps)
 	d := uint32(cfg.EmbeddingLength)
@@ -53,12 +59,21 @@ func (e *Engine) recordLayerPrefill(cb *vk.CommandBuffer, lw *gpuLayer, nextNorm
 	e.ctx.CmdBindDispatch(cb, e.pipes.qkNormRoPEKVBatch, unsafe.Pointer(&qkPC), uint32(unsafe.Sizeof(qkPC)), [3]uint32{nHead + nKV, batchT, 1})
 	e.ctx.CmdBarrierCompute(cb)
 
-	attnPC := spirv.AttentionGQABatchPC{
-		AddrQKV: e.scratch.qkv, AddrKCache: lw.kCache, AddrVCache: lw.vCache, AddrOut: e.scratch.attnOut,
-		AddrMeta: e.scratch.meta, NHead: nHead, NHeadKV: nKV, KVCap: lw.kvCap,
-		KVWindow: lw.kvWindow, SlotStride: slotStride, AttnScale: sc,
+	if mode.contiguous && batchT >= 32 && e.pipes.flashAttnPrefill != nil {
+		faPC := spirv.FlashAttnPrefillPC{
+			AddrQKV: e.scratch.qkv, AddrKCache: lw.kCache, AddrVCache: lw.vCache, AddrOut: e.scratch.attnOut,
+			NHead: nHead, NHeadKV: nKV, StartPos: mode.startPos, BatchT: batchT,
+			KVCap: lw.kvCap, KVWindow: lw.kvWindow, SlotStride: slotStride, SlotIdx: mode.slot, AttnScale: sc,
+		}
+		e.ctx.CmdBindDispatch(cb, e.pipes.flashAttnPrefill, unsafe.Pointer(&faPC), uint32(unsafe.Sizeof(faPC)), [3]uint32{(batchT + 63) / 64, nHead, 1})
+	} else {
+		attnPC := spirv.AttentionGQABatchPC{
+			AddrQKV: e.scratch.qkv, AddrKCache: lw.kCache, AddrVCache: lw.vCache, AddrOut: e.scratch.attnOut,
+			AddrMeta: e.scratch.meta, NHead: nHead, NHeadKV: nKV, KVCap: lw.kvCap,
+			KVWindow: lw.kvWindow, SlotStride: slotStride, AttnScale: sc,
+		}
+		e.ctx.CmdBindDispatch(cb, e.pipes.attentionGQABatch, unsafe.Pointer(&attnPC), uint32(unsafe.Sizeof(attnPC)), [3]uint32{nHead, batchT, 1})
 	}
-	e.ctx.CmdBindDispatch(cb, e.pipes.attentionGQABatch, unsafe.Pointer(&attnPC), uint32(unsafe.Sizeof(attnPC)), [3]uint32{nHead, batchT, 1})
 	e.ctx.CmdBarrierCompute(cb)
 
 	if err := e.recordCoopMatMul(cb, lw.wo, e.scratch.attnOut, e.scratch.projOut, batchT); err != nil {
@@ -103,10 +118,18 @@ func (e *Engine) prefillChunk(tokens []int32, startPos, slot int, wantLogits, ne
 	for i, tok := range tokens {
 		items[i] = BatchItem{Token: tok, Pos: startPos + i, Slot: slot}
 	}
-	return e.prefillRaggedChunk(items, wantLogits, needArgmax)
+	return e.prefillRaggedChunkMode(items, wantLogits, needArgmax, prefillAttnMode{
+		contiguous: true,
+		startPos:   uint32(startPos),
+		slot:       uint32(slot),
+	})
 }
 
 func (e *Engine) prefillRaggedChunk(items []BatchItem, wantLogits, needArgmax bool) (int32, error) {
+	return e.prefillRaggedChunkMode(items, wantLogits, needArgmax, prefillAttnMode{})
+}
+
+func (e *Engine) prefillRaggedChunkMode(items []BatchItem, wantLogits, needArgmax bool, mode prefillAttnMode) (int32, error) {
 	batchT := e.fillBatchMeta(items)
 
 	cb := e.cb
@@ -138,7 +161,7 @@ func (e *Engine) prefillRaggedChunk(items []BatchItem, wantLogits, needArgmax bo
 		if i+1 < len(e.layers) {
 			nextNorm = e.layers[i+1].attnNorm
 		}
-		if err := e.recordLayerPrefill(cb, &e.layers[i], nextNorm, batchT); err != nil {
+		if err := e.recordLayerPrefill(cb, &e.layers[i], nextNorm, batchT, mode); err != nil {
 			return 0, err
 		}
 	}
