@@ -731,6 +731,30 @@ func (ctx *Context) queueLock(queueIdx uint32) *sync.Mutex {
 	return mu
 }
 
+// SubmitAsync submits cb on queueIdx without blocking and returns the timeline semaphore value to await.
+func (ctx *Context) SubmitAsync(queueIdx uint32, cb *CommandBuffer) (uint64, error) {
+	mu := ctx.queueLock(queueIdx)
+	defer mu.Unlock()
+	var sigVal C.uint64_t
+	r := C.soku_vk_submit_async(ctx.c, C.uint32_t(queueIdx), cb.Handle, &sigVal)
+	if r != C.VK_SUCCESS {
+		return 0, fmt.Errorf("vkQueueSubmit2 async failed: %d", int32(r))
+	}
+	return uint64(sigVal), nil
+}
+
+// WaitTimeline blocks until queueIdx's timeline semaphore reaches at least val (val==0 is a no-op).
+func (ctx *Context) WaitTimeline(queueIdx uint32, val uint64) error {
+	if val == 0 {
+		return nil
+	}
+	r := C.soku_vk_wait_timeline(ctx.c, C.uint32_t(queueIdx), C.uint64_t(val))
+	if r != C.VK_SUCCESS {
+		return fmt.Errorf("vkWaitSemaphores timeline(%d) failed: %d", val, int32(r))
+	}
+	return nil
+}
+
 func (ctx *Context) SubmitAndWait(queueIdx uint32, cb *CommandBuffer) error {
 	mu := ctx.queueLock(queueIdx)
 	defer mu.Unlock()

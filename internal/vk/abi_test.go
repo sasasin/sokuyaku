@@ -83,9 +83,15 @@ int main(void) {
     CHECK_SIZE(VkSemaphoreCreateInfo, 24);
     CHECK_SIZE(VkSemaphoreTypeCreateInfo, 32);
     CHECK_SIZE(VkSemaphoreWaitInfo, 40);
+    CHECK_OFF(VkSemaphoreWaitInfo, pSemaphores, 24);
+    CHECK_OFF(VkSemaphoreWaitInfo, pValues, 32);
     CHECK_SIZE(VkSemaphoreSubmitInfo, 48);
+    CHECK_OFF(VkSemaphoreSubmitInfo, value, 24);
+    CHECK_OFF(VkSemaphoreSubmitInfo, stageMask, 32);
     CHECK_SIZE(VkCommandBufferSubmitInfo, 32);
     CHECK_SIZE(VkSubmitInfo2, 64);
+    CHECK_OFF(VkSubmitInfo2, signalSemaphoreInfoCount, 48);
+    CHECK_OFF(VkSubmitInfo2, pSignalSemaphoreInfos, 56);
     CHECK_SIZE(VkQueryPoolCreateInfo, 32);
     CHECK_SIZE(VkCooperativeMatrixPropertiesKHR, 56);
     CHECK_SIZE(VkPipelineExecutablePropertiesKHR, 536);

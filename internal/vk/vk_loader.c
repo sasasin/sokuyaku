@@ -999,11 +999,11 @@ static VkResult wait_timeline_semaphore(soku_vk_ctx* ctx, VkSemaphore sem, uint6
     return ctx->WaitSemaphores(ctx->device, &wi, timeout_ns);
 }
 
-VkResult soku_vk_submit_and_wait(soku_vk_ctx* ctx, uint32_t queue_idx, VkCommandBuffer cb) {
+VkResult soku_vk_submit_async(soku_vk_ctx* ctx, uint32_t queue_idx, VkCommandBuffer cb, uint64_t* out_signal_val) {
     if (queue_idx >= ctx->queue_count) queue_idx = 0;
 
     VkSemaphore sem = ctx->fast_sem[queue_idx];
-    uint64_t sig_val = ++ctx->fast_val[queue_idx];
+    uint64_t sig_val = ctx->fast_val[queue_idx] + 1;
 
     VkCommandBufferSubmitInfo cbsi = {0};
     cbsi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
@@ -1023,8 +1023,24 @@ VkResult soku_vk_submit_and_wait(soku_vk_ctx* ctx, uint32_t queue_idx, VkCommand
     si.pSignalSemaphoreInfos = &ssi;
 
     VkResult r = ctx->QueueSubmit2(ctx->queues[queue_idx], 1, &si, VK_NULL_HANDLE);
+    if (r == VK_SUCCESS) {
+        ctx->fast_val[queue_idx] = sig_val;
+        if (out_signal_val) *out_signal_val = sig_val;
+    }
+    return r;
+}
+
+VkResult soku_vk_wait_timeline(soku_vk_ctx* ctx, uint32_t queue_idx, uint64_t val) {
+    if (queue_idx >= ctx->queue_count) queue_idx = 0;
+    if (val == 0) return VK_SUCCESS;
+    return wait_timeline_semaphore(ctx, ctx->fast_sem[queue_idx], val, UINT64_MAX);
+}
+
+VkResult soku_vk_submit_and_wait(soku_vk_ctx* ctx, uint32_t queue_idx, VkCommandBuffer cb) {
+    uint64_t sig_val = 0;
+    VkResult r = soku_vk_submit_async(ctx, queue_idx, cb, &sig_val);
     if (r != VK_SUCCESS) return r;
-    return wait_timeline_semaphore(ctx, sem, sig_val, UINT64_MAX);
+    return soku_vk_wait_timeline(ctx, queue_idx, sig_val);
 }
 
 VkResult soku_vk_create_timestamp_pool(soku_vk_ctx* ctx, uint32_t count, VkQueryPool* out_qp) {
