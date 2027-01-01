@@ -123,14 +123,45 @@ func (e *Engine) validateBatchItems(items []BatchItem) error {
 	return nil
 }
 
-// ForwardBatchStep executes one lockstep forward pass across B active sequences (1..MaxBatch).
-// For len(items)==1 targeting slot 0 it delegates to ForwardStep.
-func (e *Engine) ForwardBatchStep(items []BatchItem, wantLogits bool) ([]int32, error) {
+func (e *Engine) recordBatchHead(cb *vk.CommandBuffer, batch uint32, wantLogits bool) error {
+	d := uint32(e.Config.EmbeddingLength)
+	eps := float32(e.Config.RMSNormEps)
+	vocab := uint32(e.Config.VocabSize)
+
+	normPC := spirv.RMSNormPC{AddrX: e.scratch.h, AddrW: e.outNorm, AddrOut: e.scratch.normed, N: d, Eps: eps}
+	e.ctx.CmdBindDispatch(cb, e.pipes.rmsnormBatch, unsafe.Pointer(&normPC), uint32(unsafe.Sizeof(normPC)), [3]uint32{1, batch, 1})
+	e.ctx.CmdBarrierCompute(cb)
+
+	if err := e.recordMatVecBatch(cb, e.output, e.scratch.normed, e.scratch.logits, batch); err != nil {
+		return err
+	}
+	e.ctx.CmdBarrierCompute(cb)
+
+	a1PC := spirv.ArgmaxStage1PC{AddrLogits: e.scratch.logits, AddrVals: e.scratch.stage1Val, AddrIdxs: e.scratch.stage1Idx, N: vocab}
+	e.ctx.CmdBindDispatch(cb, e.pipes.argmaxStage1Batch, unsafe.Pointer(&a1PC), uint32(unsafe.Sizeof(a1PC)), [3]uint32{256, batch, 1})
+	e.ctx.CmdBarrierCompute(cb)
+
+	a2PC := spirv.ArgmaxStage2PC{AddrVals: e.scratch.stage1Val, AddrIdxs: e.scratch.stage1Idx, AddrOut: e.scratch.argmaxOut, Count: 256}
+	e.ctx.CmdBindDispatch(cb, e.pipes.argmaxStage2Batch, unsafe.Pointer(&a2PC), uint32(unsafe.Sizeof(a2PC)), [3]uint32{1, batch, 1})
+	e.ctx.CmdBarrierAll(cb)
+
+	outOff := e.scratch.argmaxOut - e.scratch.buf.BDA
+	e.ctx.CmdCopyBuffer(cb, e.scratch.buf, outOff, e.scratch.hostOut, 0, uint64(batch)*4)
+	if wantLogits {
+		logOff := e.scratch.logits - e.scratch.buf.BDA
+		e.ctx.CmdCopyBuffer(cb, e.scratch.buf, logOff, e.scratch.hostLogit, 0, uint64(batch)*uint64(vocab)*4)
+	}
+	return nil
+}
+
+// ForwardBatchStepEx executes one lockstep forward pass across B active sequences,
+// skipping output_norm/lm_head/argmax when needArgmax and wantLogits are both false.
+func (e *Engine) ForwardBatchStepEx(items []BatchItem, wantLogits bool, needArgmax bool) ([]int32, error) {
 	if err := e.validateBatchItems(items); err != nil {
 		return nil, err
 	}
 	if len(items) == 1 && items[0].Slot == 0 {
-		tok, err := e.ForwardStep(items[0].Token, items[0].Pos, wantLogits)
+		tok, err := e.ForwardStepEx(items[0].Token, items[0].Pos, wantLogits, needArgmax)
 		if err != nil {
 			return nil, err
 		}
@@ -159,9 +190,6 @@ func (e *Engine) ForwardBatchStep(items []BatchItem, wantLogits bool) ([]int32, 
 	e.ctx.CmdBarrierAll(cb)
 
 	d := uint32(e.Config.EmbeddingLength)
-	eps := float32(e.Config.RMSNormEps)
-	vocab := uint32(e.Config.VocabSize)
-
 	embPC := spirv.EmbedQ4KBatchPC{AddrW: e.tokEmbd.bda, AddrOut: e.scratch.h, AddrMeta: e.scratch.meta, Cols: d}
 	e.ctx.CmdBindDispatch(cb, e.pipes.embedQ4KBatch, unsafe.Pointer(&embPC), uint32(unsafe.Sizeof(embPC)), [3]uint32{d / 256, batch, 1})
 	e.ctx.CmdBarrierCompute(cb)
@@ -172,28 +200,10 @@ func (e *Engine) ForwardBatchStep(items []BatchItem, wantLogits bool) ([]int32, 
 		}
 	}
 
-	normPC := spirv.RMSNormPC{AddrX: e.scratch.h, AddrW: e.outNorm, AddrOut: e.scratch.normed, N: d, Eps: eps}
-	e.ctx.CmdBindDispatch(cb, e.pipes.rmsnormBatch, unsafe.Pointer(&normPC), uint32(unsafe.Sizeof(normPC)), [3]uint32{1, batch, 1})
-	e.ctx.CmdBarrierCompute(cb)
-
-	if err := e.recordMatVecBatch(cb, e.output, e.scratch.normed, e.scratch.logits, batch); err != nil {
-		return nil, err
-	}
-	e.ctx.CmdBarrierCompute(cb)
-
-	a1PC := spirv.ArgmaxStage1PC{AddrLogits: e.scratch.logits, AddrVals: e.scratch.stage1Val, AddrIdxs: e.scratch.stage1Idx, N: vocab}
-	e.ctx.CmdBindDispatch(cb, e.pipes.argmaxStage1Batch, unsafe.Pointer(&a1PC), uint32(unsafe.Sizeof(a1PC)), [3]uint32{256, batch, 1})
-	e.ctx.CmdBarrierCompute(cb)
-
-	a2PC := spirv.ArgmaxStage2PC{AddrVals: e.scratch.stage1Val, AddrIdxs: e.scratch.stage1Idx, AddrOut: e.scratch.argmaxOut, Count: 256}
-	e.ctx.CmdBindDispatch(cb, e.pipes.argmaxStage2Batch, unsafe.Pointer(&a2PC), uint32(unsafe.Sizeof(a2PC)), [3]uint32{1, batch, 1})
-	e.ctx.CmdBarrierAll(cb)
-
-	outOff := e.scratch.argmaxOut - e.scratch.buf.BDA
-	e.ctx.CmdCopyBuffer(cb, e.scratch.buf, outOff, e.scratch.hostOut, 0, uint64(batch)*4)
-	if wantLogits {
-		logOff := e.scratch.logits - e.scratch.buf.BDA
-		e.ctx.CmdCopyBuffer(cb, e.scratch.buf, logOff, e.scratch.hostLogit, 0, uint64(batch)*uint64(vocab)*4)
+	if needArgmax || wantLogits {
+		if err := e.recordBatchHead(cb, batch, wantLogits); err != nil {
+			return nil, err
+		}
 	}
 	if e.gpuProf != nil {
 		e.gpuProf.EndCB(cb)
@@ -211,8 +221,10 @@ func (e *Engine) ForwardBatchStep(items []BatchItem, wantLogits bool) ([]int32, 
 	}
 
 	out := make([]int32, len(items))
-	for i := range items {
-		out[i] = int32(e.scratch.hostToks[i])
+	if needArgmax || wantLogits {
+		for i := range items {
+			out[i] = int32(e.scratch.hostToks[i])
+		}
 	}
 	return out, nil
 }

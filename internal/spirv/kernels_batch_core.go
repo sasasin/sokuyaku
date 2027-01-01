@@ -247,101 +247,25 @@ func BuildQKNormRoPEKVBatch() []uint32 {
 	return kb.EndMain()
 }
 
-type attnBatchCtx struct {
-	qkv, kCache, vCache, outBuf uint32
-	nHead, nHeadKV, kvCap       uint32
-	kvWindow, slotStride        uint32
-	pos, slotIdx, bi, attnScale uint32
-}
-
-func emitAttentionGQABatchWave(kb *KernelBuilder, a attnBatchCtx) {
-	c64 := kb.M.ConstantU32(kb.TU32, 64)
-	c96 := kb.M.ConstantU32(kb.TU32, 96)
-	c128 := kb.M.ConstantU32(kb.TU32, 128)
-	cNegInf := kb.M.ConstantF32(kb.TF32, -3.4028234e+38)
-
-	h := kb.WGIdX()
-	lane := kb.SubLane()
-	hk := kb.UDiv(h, kb.UDiv(a.nHead, a.nHeadKV))
-	qDim := kb.IMul(a.nHead, c128)
-	kvDim := kb.IMul(a.nHeadKV, c128)
-	qkvRowBase := kb.IMul(a.bi, kb.IAdd(qDim, kb.Shl(kvDim, kb.C1)))
-	qBase := kb.IAdd(qkvRowBase, kb.IMul(h, c128))
-	outBase := kb.IAdd(kb.IMul(a.bi, qDim), kb.IMul(h, c128))
-	slotBase := kb.IAdd(kb.IMul(a.slotIdx, a.slotStride), kb.IMul(hk, c128))
-
-	tEnd := kb.IAdd(a.pos, kb.C1)
-	useWin := kb.BinOp(OpLogicalAnd, kb.TBool, kb.UGt(a.kvWindow, kb.C0), kb.UGt(tEnd, a.kvWindow))
-	tStart := kb.Select(kb.TU32, useWin, kb.ISub(tEnd, a.kvWindow), kb.C0)
-
-	i0, i1, i2, i3 := lane, kb.IAdd(lane, kb.C32), kb.IAdd(lane, c64), kb.IAdd(lane, c96)
-	q0 := kb.LoadF32(a.qkv, kb.IAdd(qBase, i0))
-	q1 := kb.LoadF32(a.qkv, kb.IAdd(qBase, i1))
-	q2 := kb.LoadF32(a.qkv, kb.IAdd(qBase, i2))
-	q3 := kb.LoadF32(a.qkv, kb.IAdd(qBase, i3))
-
-	mVar := kb.DeclareLocal(kb.TF32)
-	lVar := kb.DeclareLocal(kb.TF32)
-	o0 := kb.DeclareLocal(kb.TF32)
-	o1 := kb.DeclareLocal(kb.TF32)
-	o2 := kb.DeclareLocal(kb.TF32)
-	o3 := kb.DeclareLocal(kb.TF32)
-	kb.StoreLocal(mVar, cNegInf)
-	kb.StoreLocal(lVar, kb.CF0)
-	kb.StoreLocal(o0, kb.CF0)
-	kb.StoreLocal(o1, kb.CF0)
-	kb.StoreLocal(o2, kb.CF0)
-	kb.StoreLocal(o3, kb.CF0)
-
-	kb.ForU32DontUnroll(tStart, tEnd, kb.C1, func(t uint32) {
-		slot := kb.UMod(t, a.kvCap)
-		kvBase := kb.IAdd(slotBase, kb.IMul(slot, kvDim))
-		k0 := kb.LoadF32(a.kCache, kb.IAdd(kvBase, i0))
-		k1 := kb.LoadF32(a.kCache, kb.IAdd(kvBase, i1))
-		k2 := kb.LoadF32(a.kCache, kb.IAdd(kvBase, i2))
-		k3 := kb.LoadF32(a.kCache, kb.IAdd(kvBase, i3))
-		dot := kb.FMA(q0, k0, kb.FMA(q1, k1, kb.FMA(q2, k2, kb.FMul(q3, k3))))
-		sc := kb.FMul(kb.SubgroupFAdd(dot), a.attnScale)
-
-		mOld := kb.LoadLocal(kb.TF32, mVar)
-		mNew := kb.FMax(mOld, sc)
-		corr := kb.Exp(kb.FSub(mOld, mNew))
-		p := kb.Exp(kb.FSub(sc, mNew))
-		kb.StoreLocal(mVar, mNew)
-		kb.StoreLocal(lVar, kb.FMA(kb.LoadLocal(kb.TF32, lVar), corr, p))
-
-		v0 := kb.LoadF32(a.vCache, kb.IAdd(kvBase, i0))
-		v1 := kb.LoadF32(a.vCache, kb.IAdd(kvBase, i1))
-		v2 := kb.LoadF32(a.vCache, kb.IAdd(kvBase, i2))
-		v3 := kb.LoadF32(a.vCache, kb.IAdd(kvBase, i3))
-		kb.StoreLocal(o0, kb.FMA(kb.LoadLocal(kb.TF32, o0), corr, kb.FMul(p, v0)))
-		kb.StoreLocal(o1, kb.FMA(kb.LoadLocal(kb.TF32, o1), corr, kb.FMul(p, v1)))
-		kb.StoreLocal(o2, kb.FMA(kb.LoadLocal(kb.TF32, o2), corr, kb.FMul(p, v2)))
-		kb.StoreLocal(o3, kb.FMA(kb.LoadLocal(kb.TF32, o3), corr, kb.FMul(p, v3)))
-	})
-
-	inv := kb.FDiv(kb.CF1, kb.LoadLocal(kb.TF32, lVar))
-	kb.StoreF32(a.outBuf, kb.IAdd(outBase, i0), kb.FMul(kb.LoadLocal(kb.TF32, o0), inv))
-	kb.StoreF32(a.outBuf, kb.IAdd(outBase, i1), kb.FMul(kb.LoadLocal(kb.TF32, o1), inv))
-	kb.StoreF32(a.outBuf, kb.IAdd(outBase, i2), kb.FMul(kb.LoadLocal(kb.TF32, o2), inv))
-	kb.StoreF32(a.outBuf, kb.IAdd(outBase, i3), kb.FMul(kb.LoadLocal(kb.TF32, o3), inv))
-}
-
-// BuildAttentionGQABatch computes GQA online-softmax attention across gy = Batch independent slots.
-// Dispatch: gx = NHead, gy = Batch, gz = 1, local_size_x = 32.
+// BuildAttentionGQABatch computes GQA online-softmax attention across gy = Batch independent slots
+// using 8 Wave32 subgroups (Flash-Decoding) and coalesced vec4 loads.
+// Dispatch: gx = NHead, gy = Batch, gz = 1, local_size_x = 256.
 func BuildAttentionGQABatch() []uint32 {
 	types := []uint32{
 		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
 		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeF32,
 	}
 	offsets := []uint32{0, 8, 16, 24, 32, 40, 44, 48, 52, 56, 60}
-	kb := NewKernelBuilder(32, types, offsets, true)
-	kb.BeginMain(32)
+	kb := NewKernelBuilder(256, types, offsets, true)
+	smM, pM := kb.DeclareWorkgroupF32(8)
+	smL, pL := kb.DeclareWorkgroupF32(8)
+	smO, pO := kb.DeclareWorkgroupF32(8 * 128)
+	kb.BeginMain(256)
 
-	qkv := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(0, kb.TU64))
-	kCache := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(1, kb.TU64))
-	vCache := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(2, kb.TU64))
-	outBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(3, kb.TU64))
+	qkv := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(0, kb.TU64))
+	kCache := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(1, kb.TU64))
+	vCache := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(2, kb.TU64))
+	outBuf := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(3, kb.TU64))
 	meta := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(4, kb.TU64))
 	nHead := kb.LoadPC(5, kb.TU32)
 	nHeadKV := kb.LoadPC(6, kb.TU32)
@@ -351,15 +275,33 @@ func BuildAttentionGQABatch() []uint32 {
 	attnScale := kb.LoadPC(10, kb.TF32)
 
 	bi := kb.WGIdY()
+	h := kb.WGIdX()
+	lane := kb.SubLane()
+	wave := kb.Shr(kb.LocalIdx(), kb.C5)
 	metaBase := kb.IMul(bi, kb.C4)
 	pos := kb.LoadU32(meta, kb.IAdd(metaBase, kb.C1))
 	slotIdx := kb.LoadU32(meta, kb.IAdd(metaBase, kb.C2))
 
-	emitAttentionGQABatchWave(kb, attnBatchCtx{
+	hk := kb.UDiv(h, kb.UDiv(nHead, nHeadKV))
+	qV4Dim := kb.IMul(nHead, kb.C32)
+	kvV4Dim := kb.IMul(nHeadKV, kb.C32)
+	qkvRowV4 := kb.IMul(bi, kb.IAdd(qV4Dim, kb.Shl(kvV4Dim, kb.C1)))
+	qV4Base := kb.IAdd(qkvRowV4, kb.IMul(h, kb.C32))
+	outV4Base := kb.IAdd(kb.IMul(bi, qV4Dim), kb.IMul(h, kb.C32))
+	hkV4Off := kb.IAdd(kb.IMul(slotIdx, kb.Shr(slotStride, kb.C2)), kb.IMul(hk, kb.C32))
+
+	tEnd := kb.IAdd(pos, kb.C1)
+	useWin := kb.BinOp(OpLogicalAnd, kb.TBool, kb.UGt(kvWindow, kb.C0), kb.UGt(tEnd, kvWindow))
+	tStart := kb.Select(kb.TU32, useWin, kb.ISub(tEnd, kvWindow), kb.C0)
+
+	sm := attnSMEM{smM, pM, smL, pL, smO, pO}
+	emitAttnFlashDecodeLoop(kb, sm, attnCtx{
 		qkv: qkv, kCache: kCache, vCache: vCache, outBuf: outBuf,
-		nHead: nHead, nHeadKV: nHeadKV, kvCap: kvCap,
-		kvWindow: kvWindow, slotStride: slotStride,
-		pos: pos, slotIdx: slotIdx, bi: bi, attnScale: attnScale,
+		nHead: nHead, nHeadKV: nHeadKV, pos: pos, kvCap: kvCap,
+		tStart: tStart, attnScale: attnScale,
+	}, attnLoopRange{qV4Base: qV4Base, hkV4Off: hkV4Off, kvV4Dim: kvV4Dim, tEnd: tEnd})
+	kb.If(kb.IEq(wave, kb.C0), func() {
+		emitAttnMergeWaves(kb, sm, outBuf, outV4Base, lane)
 	})
 	return kb.EndMain()
 }
