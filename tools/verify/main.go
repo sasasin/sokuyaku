@@ -10,12 +10,15 @@ import (
 func cmdGate(args []string) int {
 	fast := false
 	envCheck := false
+	full := false
 	for _, arg := range args {
 		switch arg {
 		case "--fast":
 			fast = true
 		case "--env-check":
 			envCheck = true
+		case "--full":
+			full = true
 		}
 	}
 
@@ -48,9 +51,18 @@ func cmdGate(args []string) int {
 			stepSpec{name: "cli", args: []string{"go", "test", "-v", "-count=1", "./cmd/sokuyaku/..."}},
 		)
 	}
+	if full {
+		steps = append(steps, stepSpec{
+			name: "multimodel",
+			args: []string{"go", "test", "-v", "-count=1", "-run", "^TestFullGate(2B|8B)$", "./internal/engine/..."},
+			env:  []string{"SOKUYAKU_FULL_GATE=1"},
+		})
+	}
 	mode := "gate"
 	if fast {
 		mode = "gate-fast"
+	} else if full {
+		mode = "gate-full"
 	}
 	return runSteps(mode, false, steps)
 }
@@ -98,7 +110,7 @@ func cmdReport(args []string) int {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: go run ./tools/verify <gate [--fast | --env-check] | bench [--prof] | report [--diff BASE CUR]>")
+	fmt.Fprintln(os.Stderr, "usage: go run ./tools/verify <gate [--fast | --env-check | --full] | bench [--prof] | report [--diff BASE CUR]>")
 }
 
 func main() {
