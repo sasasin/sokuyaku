@@ -31,8 +31,12 @@ func (e *Engine) recordCoopMMVQ(cb *vk.CommandBuffer, w gpuTensor, xBDA, yBDA ui
 	}
 }
 
+func (e *Engine) useCoopMMVQ(batch uint32) bool {
+	return batch >= 8 && batch <= 16 && e.Config.EmbeddingLength >= 4096 && e.pipes.coopMMVQQ4K != nil && e.pipes.coopMMVQQ6K != nil
+}
+
 func (e *Engine) recordMatVecBatch(cb *vk.CommandBuffer, w gpuTensor, xBDA, yBDA uint64, batch uint32) error {
-	if batch >= 6 && batch <= 16 && e.Config.EmbeddingLength >= 2560 && e.pipes.coopMMVQQ4K != nil && e.pipes.coopMMVQQ6K != nil {
+	if e.useCoopMMVQ(batch) {
 		return e.recordCoopMMVQ(cb, w, xBDA, yBDA, batch)
 	}
 	gx := (w.rows + 3) / 4
@@ -99,14 +103,23 @@ func (e *Engine) recordLayerBatch(cb *vk.CommandBuffer, lw *gpuLayer, nextNorm u
 	e.ctx.CmdBindDispatch(cb, e.pipes.postNormAddRMSNormBatch, unsafe.Pointer(&postPC), uint32(unsafe.Sizeof(postPC)), [3]uint32{1, batch, 1})
 	e.ctx.CmdBarrierCompute(cb)
 
-	if err := e.recordMatVecBatch(cb, lw.ffnUp, e.scratch.normed, e.scratch.ffnGU, batch); err != nil {
-		return err
-	}
-	e.ctx.CmdBarrierCompute(cb)
+	if !e.useCoopMMVQ(batch) && lw.ffnUp.typ == gguf.TypeQ4_K {
+		guPC := spirv.GateUpSwiGLUQ4KBatchPC{
+			AddrW: lw.ffnUp.bda, AddrX: e.scratch.normed, AddrOut: e.scratch.ffnAct,
+			DFF: dFF, Cols: lw.ffnUp.cols, Batch: batch,
+		}
+		e.ctx.CmdBindDispatch(cb, e.pipes.gateUpSwiGLUQ4KBatch, unsafe.Pointer(&guPC), uint32(unsafe.Sizeof(guPC)), [3]uint32{(dFF + 3) / 4, 1, 1})
+		e.ctx.CmdBarrierCompute(cb)
+	} else {
+		if err := e.recordMatVecBatch(cb, lw.ffnUp, e.scratch.normed, e.scratch.ffnGU, batch); err != nil {
+			return err
+		}
+		e.ctx.CmdBarrierCompute(cb)
 
-	swiPC := spirv.SwiGLUPC{AddrGU: e.scratch.ffnGU, AddrOut: e.scratch.ffnAct, N: dFF}
-	e.ctx.CmdBindDispatch(cb, e.pipes.swigluBatch, unsafe.Pointer(&swiPC), uint32(unsafe.Sizeof(swiPC)), [3]uint32{(dFF + 255) / 256, batch, 1})
-	e.ctx.CmdBarrierCompute(cb)
+		swiPC := spirv.SwiGLUPC{AddrGU: e.scratch.ffnGU, AddrOut: e.scratch.ffnAct, N: dFF}
+		e.ctx.CmdBindDispatch(cb, e.pipes.swigluBatch, unsafe.Pointer(&swiPC), uint32(unsafe.Sizeof(swiPC)), [3]uint32{(dFF + 255) / 256, batch, 1})
+		e.ctx.CmdBarrierCompute(cb)
+	}
 
 	if err := e.recordMatVecBatch(cb, lw.ffnDown, e.scratch.ffnAct, e.scratch.projOut, batch); err != nil {
 		return err
@@ -199,6 +212,41 @@ func (e *Engine) recordBatchLayers(cb *vk.CommandBuffer, batch uint32) error {
 	return nil
 }
 
+func (e *Engine) recordBatchGraph(cb *vk.CommandBuffer, batch uint32, wantLogits, needArgmax bool) error {
+	metaOff := e.scratch.meta - e.scratch.buf.BDA
+	e.ctx.CmdCopyBuffer(cb, e.scratch.hostMeta, 0, e.scratch.buf, metaOff, uint64(batch)*16)
+	e.ctx.CmdBarrierAll(cb)
+
+	if err := e.recordBatchLayers(cb, batch); err != nil {
+		return err
+	}
+	if needArgmax || wantLogits {
+		return e.recordBatchHead(cb, batch, wantLogits)
+	}
+	return nil
+}
+
+func (e *Engine) getOrRecordDecodeBatchCB(batch uint32) (*vk.CommandBuffer, error) {
+	if cb := e.decodeBatchCB[batch]; cb != nil {
+		return cb, nil
+	}
+	cb, err := e.ctx.AllocCommandBuffer(e.pool)
+	if err != nil {
+		return nil, err
+	}
+	if err := e.ctx.BeginCmd(cb, 0); err != nil {
+		return nil, err
+	}
+	if err := e.recordBatchGraph(cb, batch, false, true); err != nil {
+		return nil, err
+	}
+	if err := e.ctx.EndCmd(cb); err != nil {
+		return nil, err
+	}
+	e.decodeBatchCB[batch] = cb
+	return cb, nil
+}
+
 // ForwardBatchStepEx executes one lockstep forward pass across B active sequences,
 // skipping lm_head/argmax when needArgmax and wantLogits are both false.
 func (e *Engine) ForwardBatchStepEx(items []BatchItem, wantLogits bool, needArgmax bool) ([]int32, error) {
@@ -214,6 +262,21 @@ func (e *Engine) ForwardBatchStepEx(items []BatchItem, wantLogits bool, needArgm
 	}
 
 	batch := e.fillBatchMeta(items)
+	if e.gpuProf == nil && !wantLogits && needArgmax && len(items) >= 2 {
+		cb, err := e.getOrRecordDecodeBatchCB(batch)
+		if err != nil {
+			return nil, err
+		}
+		if err := e.ctx.SubmitAndWait(0, cb); err != nil {
+			return nil, err
+		}
+		out := make([]int32, len(items))
+		for i := range items {
+			out[i] = int32(e.scratch.hostToks[i])
+		}
+		return out, nil
+	}
+
 	cb := e.cb
 	if err := e.ctx.BeginCmd(cb, vk.CmdUsageOneTime); err != nil {
 		return nil, err
@@ -221,18 +284,8 @@ func (e *Engine) ForwardBatchStepEx(items []BatchItem, wantLogits bool, needArgm
 	if e.gpuProf != nil {
 		e.gpuProf.BeginCB(cb, "batch_step")
 	}
-
-	metaOff := e.scratch.meta - e.scratch.buf.BDA
-	e.ctx.CmdCopyBuffer(cb, e.scratch.hostMeta, 0, e.scratch.buf, metaOff, uint64(batch)*16)
-	e.ctx.CmdBarrierAll(cb)
-
-	if err := e.recordBatchLayers(cb, batch); err != nil {
+	if err := e.recordBatchGraph(cb, batch, wantLogits, needArgmax); err != nil {
 		return nil, err
-	}
-	if needArgmax || wantLogits {
-		if err := e.recordBatchHead(cb, batch, wantLogits); err != nil {
-			return nil, err
-		}
 	}
 	if err := e.finishBatchCB(cb); err != nil {
 		return nil, err
