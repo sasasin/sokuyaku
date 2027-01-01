@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	"github.com/sasasin/sokuyaku/internal/profile"
 )
 
 // SpeculativeStats tracks cumulative draft acceptance metrics across generations.
@@ -38,6 +40,7 @@ type SpeculativeEngine struct {
 	target      *Engine
 	draft       *Engine
 	ownsEngines bool
+	genMu       sync.Mutex
 	mu          sync.Mutex
 	stats       SpeculativeStats
 }
@@ -114,6 +117,22 @@ func (s *SpeculativeEngine) ResetStats() {
 	s.mu.Lock()
 	s.stats = SpeculativeStats{}
 	s.mu.Unlock()
+}
+
+// LoadProfile returns combined load timings across target and draft engines.
+func (s *SpeculativeEngine) LoadProfile() profile.LoadProfile {
+	if s == nil {
+		return profile.LoadProfile{}
+	}
+	tp := s.target.LoadProfile()
+	dp := s.draft.LoadProfile()
+	return profile.LoadProfile{
+		ModelOpenMS:      tp.ModelOpenMS + dp.ModelOpenMS,
+		TokenizerBuildMS: tp.TokenizerBuildMS + dp.TokenizerBuildMS,
+		WeightUploadMS:   tp.WeightUploadMS + dp.WeightUploadMS,
+		PipelineBuildMS:  tp.PipelineBuildMS + dp.PipelineBuildMS,
+		ModelBytes:       tp.ModelBytes + dp.ModelBytes,
+	}
 }
 
 // Close releases target and draft engines when constructed via LoadSpeculativeModel.
@@ -276,6 +295,8 @@ func (s *SpeculativeEngine) runSpecRound(st *specLoopState, kTarget int) error {
 // Generate performs greedy decoding on target accelerated by speculative drafts from draft.
 // Output tokens match target.Generate(ctx, req) exactly for identical inputs.
 func (s *SpeculativeEngine) Generate(ctx context.Context, req GenerateRequest) (*GenerateResult, error) {
+	s.genMu.Lock()
+	defer s.genMu.Unlock()
 	if len(req.PromptIDs) == 0 {
 		return nil, fmt.Errorf("prompt tokens must not be empty")
 	}

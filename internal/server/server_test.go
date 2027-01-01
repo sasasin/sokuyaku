@@ -242,3 +242,129 @@ func TestSakuttoProtocolE2EWithVulkan08B(t *testing.T) {
 		}
 	}
 }
+
+func postCompletion(t *testing.T, url, prompt string, stream bool) (text, finish string) {
+	t.Helper()
+	payload, _ := json.Marshal(map[string]any{
+		"model":       "plamo-3-translate",
+		"prompt":      prompt,
+		"max_tokens":  64,
+		"temperature": 0,
+		"stop":        pfml3.StopTokens,
+		"stream":      stream,
+	})
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, url+"/v1/completions", bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("/v1/completions status=%d", resp.StatusCode)
+	}
+	if !stream {
+		var obj struct {
+			Choices []struct {
+				Text         string `json:"text"`
+				FinishReason string `json:"finish_reason"`
+			} `json:"choices"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&obj); err != nil {
+			t.Fatal(err)
+		}
+		return obj.Choices[0].Text, obj.Choices[0].FinishReason
+	}
+	var out strings.Builder
+	sc := bufio.NewScanner(resp.Body)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if data == "[DONE]" {
+			break
+		}
+		var obj struct {
+			Choices []struct {
+				Text         string `json:"text"`
+				FinishReason string `json:"finish_reason"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal([]byte(data), &obj); err != nil {
+			t.Fatalf("bad SSE JSON: %v", err)
+		}
+		out.WriteString(obj.Choices[0].Text)
+		if obj.Choices[0].FinishReason != "" {
+			finish = obj.Choices[0].FinishReason
+		}
+	}
+	return out.String(), finish
+}
+
+func TestSpeculativeBackendHTTP08B(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real GPU speculative HTTP test in -short mode")
+	}
+	modelPath, err := modelpath.Resolve(modelpath.Options{Size: "0.8b"})
+	if err != nil {
+		t.Skipf("0.8b model not cached: %v", err)
+	}
+	se, err := engine.LoadSpeculativeModel(
+		engine.Options{ModelPath: modelPath, MaxContext: 2048, MaxBatch: 1, MaxVerify: engine.MaxBatchLimit},
+		engine.Options{ModelPath: modelPath, MaxContext: 2048},
+	)
+	if err != nil {
+		t.Fatalf("LoadSpeculativeModel: %v", err)
+	}
+	defer se.Close()
+
+	specBackend := NewSpeculativeBackend(se, "0.8b")
+	if specBackend.MaxConcurrency() != 1 {
+		t.Fatalf("MaxConcurrency() = %d, want 1", specBackend.MaxConcurrency())
+	}
+	tsSpec := httptest.NewServer(New(specBackend))
+	defer tsSpec.Close()
+
+	mReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, tsSpec.URL+"/v1/models", nil)
+	mResp, err := http.DefaultClient.Do(mReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mObj struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(mResp.Body).Decode(&mObj); err != nil {
+		_ = mResp.Body.Close()
+		t.Fatal(err)
+	}
+	_ = mResp.Body.Close()
+	if len(mObj.Data) != 2 || mObj.Data[0].ID != "plamo-3-translate" || mObj.Data[1].ID != "plamo-3-translate-0.8b" {
+		t.Fatalf("unexpected /v1/models: %+v", mObj.Data)
+	}
+
+	sched := engine.NewBatchScheduler(se.Target())
+	defer sched.Close()
+	tsBase := httptest.NewServer(New(NewSchedulerBackend(sched, "0.8b")))
+	defer tsBase.Close()
+
+	raw, err := os.ReadFile(filepath.Join("..", "benchdata", "golden_0.8b.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var g benchdata.GoldenFile
+	if err := json.Unmarshal(raw, &g); err != nil {
+		t.Fatal(err)
+	}
+	e := g.Entries[1] // en_ja_short
+	for _, stream := range []bool{false, true} {
+		bTxt, bFin := postCompletion(t, tsBase.URL, e.Prompt, stream)
+		sTxt, sFin := postCompletion(t, tsSpec.URL, e.Prompt, stream)
+		if bTxt != sTxt || bFin != sFin || sTxt != e.OutputText {
+			t.Fatalf("stream=%v mismatch: base=(%q,%q) spec=(%q,%q) want=%q", stream, bTxt, bFin, sTxt, sFin, e.OutputText)
+		}
+	}
+}

@@ -239,25 +239,62 @@ func translateChunksBatched(ctx context.Context, r *genRunner, sched *engine.Bat
 	return plan.Assemble(translated, &sp.DocConv)
 }
 
-func runDocumentTranslate(ctx context.Context, opts cliOpts, src *docconv.Source, out io.Writer, sp *profile.SessionProfile, tWall time.Time) int {
-	plan, err := docconv.PrepareDocument(src, opts.format, &sp.DocConv)
+func loadSpeculativeFromOpts(opts cliOpts, enablePrefixCache bool) (*engine.SpeculativeEngine, error) {
+	targetPath, err := modelpath.Resolve(modelpath.Options{
+		Size:      opts.model,
+		ModelPath: opts.modelPath,
+		ModelDir:  opts.modelDir,
+	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
-		return 1
+		return nil, err
 	}
+	draftPath, err := modelpath.Resolve(modelpath.Options{
+		Size:     opts.draftModel,
+		ModelDir: opts.modelDir,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return engine.LoadSpeculativeModel(
+		engine.Options{
+			ModelPath:         targetPath,
+			GPUSpec:           opts.gpu,
+			MaxContext:        opts.maxCtx,
+			MaxBatch:          1,
+			MaxVerify:         engine.MaxBatchLimit,
+			EnablePrefixCache: enablePrefixCache,
+		},
+		engine.Options{
+			ModelPath:         draftPath,
+			GPUSpec:           opts.gpu,
+			MaxContext:        opts.maxCtx,
+			EnablePrefixCache: enablePrefixCache,
+		},
+	)
+}
+
+func translatePlanWithSpeculative(ctx context.Context, opts cliOpts, plan *docconv.PreparedDocument, sp *profile.SessionProfile) (string, error) {
+	se, err := loadSpeculativeFromOpts(opts, true)
+	if err != nil {
+		return "", fmt.Errorf("engine init failed: %w", err)
+	}
+	defer se.Close()
+	sp.Load = se.LoadProfile()
+	sp.Infer.MaxBatch = 1
+	runner := &genRunner{eng: se.Target(), gen: se, maxTokens: opts.maxTokens}
+	return plan.Translate(ctx, 1, makeDocTranslator(runner, opts, sp), &sp.DocConv)
+}
+
+func translatePlanStandard(ctx context.Context, opts cliOpts, plan *docconv.PreparedDocument, sp *profile.SessionProfile) (string, error) {
 	modelPath, err := modelpath.Resolve(modelpath.Options{
 		Size:      opts.model,
 		ModelPath: opts.modelPath,
 		ModelDir:  opts.modelDir,
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
-		return 1
+		return "", err
 	}
-	effectiveBatch := min(plan.ChunkCount(), opts.maxBatch)
-	if effectiveBatch < 1 {
-		effectiveBatch = 1
-	}
+	effectiveBatch := max(1, min(plan.ChunkCount(), opts.maxBatch))
 	eng, err := engine.LoadModel(engine.Options{
 		ModelPath:         modelPath,
 		GPUSpec:           opts.gpu,
@@ -266,25 +303,35 @@ func runDocumentTranslate(ctx context.Context, opts cliOpts, src *docconv.Source
 		EnablePrefixCache: true,
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "ERROR: engine init failed: %v\n", err)
-		return 1
+		return "", fmt.Errorf("engine init failed: %w", err)
 	}
 	defer eng.Close()
 	sp.Load = eng.LoadProfile()
 	sp.Infer.MaxBatch = eng.MaxBatch
-
-	var translated string
 	if effectiveBatch > 1 {
 		sched := engine.NewBatchScheduler(eng)
 		defer sched.Close()
 		runner := &genRunner{eng: eng, gen: sched, maxTokens: opts.maxTokens}
-		translated, err = translateChunksBatched(ctx, runner, sched, plan, opts, sp)
+		return translateChunksBatched(ctx, runner, sched, plan, opts, sp)
+	}
+	runner := &genRunner{eng: eng, gen: eng, maxTokens: opts.maxTokens}
+	return plan.Translate(ctx, 1, makeDocTranslator(runner, opts, sp), &sp.DocConv)
+}
+
+func runDocumentTranslate(ctx context.Context, opts cliOpts, src *docconv.Source, out io.Writer, sp *profile.SessionProfile, tWall time.Time) int {
+	plan, err := docconv.PrepareDocument(src, opts.format, &sp.DocConv)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
+		return 1
+	}
+	var translated string
+	if opts.draftModel != "" {
+		translated, err = translatePlanWithSpeculative(ctx, opts, plan, sp)
 	} else {
-		runner := &genRunner{eng: eng, gen: eng, maxTokens: opts.maxTokens}
-		translated, err = plan.Translate(ctx, 1, makeDocTranslator(runner, opts, sp), &sp.DocConv)
+		translated, err = translatePlanStandard(ctx, opts, plan, sp)
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "ERROR: translation failed: %v\n", err)
+		fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
 		return 1
 	}
 	if opts.output != "" {
@@ -400,34 +447,46 @@ func runTranslate(opts cliOpts, in io.Reader, out io.Writer) int {
 }
 
 func runStreamPlainStdin(ctx context.Context, opts cliOpts, prompt string, out io.Writer, sp *profile.SessionProfile, tWall time.Time) int {
-	modelPath, err := modelpath.Resolve(modelpath.Options{
-		Size:      opts.model,
-		ModelPath: opts.modelPath,
-		ModelDir:  opts.modelDir,
-	})
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
-		return 1
+	var runner *genRunner
+	if opts.draftModel != "" {
+		se, err := loadSpeculativeFromOpts(opts, false)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ERROR: engine init failed: %v\n", err)
+			return 1
+		}
+		defer se.Close()
+		sp.Load = se.LoadProfile()
+		runner = &genRunner{eng: se.Target(), gen: se, maxTokens: opts.maxTokens}
+	} else {
+		modelPath, err := modelpath.Resolve(modelpath.Options{
+			Size:      opts.model,
+			ModelPath: opts.modelPath,
+			ModelDir:  opts.modelDir,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
+			return 1
+		}
+		eng, err := engine.LoadModel(engine.Options{
+			ModelPath:  modelPath,
+			GPUSpec:    opts.gpu,
+			MaxContext: opts.maxCtx,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ERROR: engine init failed: %v\n", err)
+			return 1
+		}
+		defer eng.Close()
+		sp.Load = eng.LoadProfile()
+		runner = &genRunner{eng: eng, gen: eng, maxTokens: opts.maxTokens}
 	}
-	eng, err := engine.LoadModel(engine.Options{
-		ModelPath:  modelPath,
-		GPUSpec:    opts.gpu,
-		MaxContext: opts.maxCtx,
-	})
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "ERROR: engine init failed: %v\n", err)
-		return 1
-	}
-	defer eng.Close()
 
-	sp.Load = eng.LoadProfile()
 	tEnc := time.Now()
-	promptIDs := eng.Tokenizer.Encode(prompt, true)
+	promptIDs := runner.eng.Tokenizer.Encode(prompt, true)
 	sp.Tokenize.EncodeCalls = 1
 	sp.Tokenize.EncodeTokens = int64(len(promptIDs))
 	sp.Tokenize.EncodeMS = float64(time.Since(tEnc).Microseconds()) / 1000.0
 
-	runner := &genRunner{eng: eng, gen: eng, maxTokens: opts.maxTokens}
 	translated, err := runner.generate(ctx, promptIDs, out, sp)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ERROR: translation failed: %v\n", err)
