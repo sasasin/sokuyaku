@@ -193,8 +193,8 @@ func BuildQKNormRoPEKVBatch() []uint32 {
 	kNorm := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(2, kb.TU64))
 	cosBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(3, kb.TU64))
 	sinBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(4, kb.TU64))
-	kCache := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(5, kb.TU64))
-	vCache := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(6, kb.TU64))
+	kCacheU32 := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(5, kb.TU64))
+	vCacheU32 := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(6, kb.TU64))
 	meta := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(7, kb.TU64))
 	nHead := kb.LoadPC(8, kb.TU32)
 	nHeadKV := kb.LoadPC(9, kb.TU32)
@@ -203,7 +203,6 @@ func BuildQKNormRoPEKVBatch() []uint32 {
 	eps := kb.LoadPC(12, kb.TF32)
 
 	c64 := kb.M.ConstantU32(kb.TU32, 64)
-	c96 := kb.M.ConstantU32(kb.TU32, 96)
 	c128 := kb.M.ConstantU32(kb.TU32, 128)
 	wg := kb.WGIdX()
 	bi := kb.WGIdY()
@@ -215,6 +214,7 @@ func BuildQKNormRoPEKVBatch() []uint32 {
 	kvSlot := kb.UMod(pos, kvCap)
 	qDim := kb.IMul(nHead, c128)
 	kvDim := kb.IMul(nHeadKV, c128)
+	kvU32Dim := kb.IMul(nHeadKV, c64)
 	qkvRowBase := kb.IMul(bi, kb.IAdd(qDim, kb.Shl(kvDim, kb.C1)))
 
 	kb.If(kb.ULt(wg, nHead), func() {
@@ -229,15 +229,12 @@ func BuildQKNormRoPEKVBatch() []uint32 {
 		kSrc := kb.IAdd(qkvRowBase, kb.IAdd(qDim, kb.IMul(hk, c128)))
 		vSrc := kb.IAdd(kSrc, kvDim)
 		slotBase := kb.IMul(slotIdx, slotStride)
-		dstBase := kb.IAdd(slotBase, kb.IAdd(kb.IMul(kvSlot, kvDim), kb.IMul(hk, c128)))
+		dstU32 := kb.IAdd(slotBase, kb.IAdd(kb.IMul(kvSlot, kvU32Dim), kb.IMul(hk, c64)))
 		emitHeadNormRoPEStore(kb, qkNormArgs{
-			srcBuf: qkv, wBuf: kNorm, cosBuf: cosBuf, sinBuf: sinBuf, dstBuf: kCache,
-			srcBase: kSrc, dstBase: dstBase, pos: pos, eps: eps, lane: lane,
+			srcBuf: qkv, wBuf: kNorm, cosBuf: cosBuf, sinBuf: sinBuf, dstBuf: kCacheU32,
+			srcBase: kSrc, dstBase: dstU32, pos: pos, eps: eps, lane: lane, dstF16: true,
 		})
-		for _, off := range []uint32{kb.C0, kb.C32, c64, c96} {
-			idx := kb.IAdd(lane, off)
-			kb.StoreF32(vCache, kb.IAdd(dstBase, idx), kb.LoadF32(qkv, kb.IAdd(vSrc, idx)))
-		}
+		emitStoreVCacheF16(kb, qkv, vCacheU32, vSrc, dstU32, lane)
 	})
 	return kb.EndMain()
 }
@@ -258,8 +255,8 @@ func BuildAttentionGQABatch() []uint32 {
 	kb.BeginMain(256)
 
 	qkv := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(0, kb.TU64))
-	kCache := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(1, kb.TU64))
-	vCache := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(2, kb.TU64))
+	kCacheU32 := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(1, kb.TU64))
+	vCacheU32 := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(2, kb.TU64))
 	outBuf := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(3, kb.TU64))
 	meta := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(4, kb.TU64))
 	nHead := kb.LoadPC(5, kb.TU32)
@@ -269,6 +266,7 @@ func BuildAttentionGQABatch() []uint32 {
 	slotStride := kb.LoadPC(9, kb.TU32)
 	attnScale := kb.LoadPC(10, kb.TF32)
 
+	c64 := kb.M.ConstantU32(kb.TU32, 64)
 	bi := kb.WGIdY()
 	h := kb.WGIdX()
 	lane := kb.SubLane()
@@ -280,10 +278,11 @@ func BuildAttentionGQABatch() []uint32 {
 	hk := kb.UDiv(h, kb.UDiv(nHead, nHeadKV))
 	qV4Dim := kb.IMul(nHead, kb.C32)
 	kvV4Dim := kb.IMul(nHeadKV, kb.C32)
+	kvU32Dim := kb.IMul(nHeadKV, c64)
 	qkvRowV4 := kb.IMul(bi, kb.IAdd(qV4Dim, kb.Shl(kvV4Dim, kb.C1)))
 	qV4Base := kb.IAdd(qkvRowV4, kb.IMul(h, kb.C32))
 	outV4Base := kb.IAdd(kb.IMul(bi, qV4Dim), kb.IMul(h, kb.C32))
-	hkV4Off := kb.IAdd(kb.IMul(slotIdx, kb.Shr(slotStride, kb.C2)), kb.IMul(hk, kb.C32))
+	hkU32Off := kb.IAdd(kb.IMul(slotIdx, slotStride), kb.IMul(hk, c64))
 
 	tEnd := kb.IAdd(pos, kb.C1)
 	useWin := kb.BinOp(OpLogicalAnd, kb.TBool, kb.UGt(kvWindow, kb.C0), kb.UGt(tEnd, kvWindow))
@@ -291,10 +290,10 @@ func BuildAttentionGQABatch() []uint32 {
 
 	sm := attnSMEM{smM, pM, smL, pL, smO, pO}
 	emitAttnFlashDecodeLoop(kb, sm, attnCtx{
-		qkv: qkv, kCache: kCache, vCache: vCache, outBuf: outBuf,
+		qkv: qkv, kCache: kCacheU32, vCache: vCacheU32, outBuf: outBuf,
 		nHead: nHead, nHeadKV: nHeadKV, pos: pos, kvCap: kvCap,
 		tStart: tStart, attnScale: attnScale,
-	}, attnLoopRange{qV4Base: qV4Base, hkV4Off: hkV4Off, kvV4Dim: kvV4Dim, tEnd: tEnd})
+	}, attnLoopRange{qV4Base: qV4Base, hkV4Off: hkU32Off, kvV4Dim: kvU32Dim, tEnd: tEnd})
 	kb.If(kb.IEq(wave, kb.C0), func() {
 		emitAttnMergeWaves(kb, sm, outBuf, outV4Base, lane)
 	})

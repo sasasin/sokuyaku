@@ -32,7 +32,7 @@ type prefixCache struct {
 }
 
 func newPrefixCache(ctx *vk.Context, cfg gguf.PLaMo3Config) (*prefixCache, error) {
-	kvDimBytes := uint64(cfg.HeadCountKV * cfg.ValueLength * 4)
+	kvDimBytes := uint64(cfg.HeadCountKV * cfg.ValueLength * 2)
 	layerStride := align256(uint64(prefixCacheMaxTok) * kvDimBytes)
 	entryStride := 2 * layerStride * uint64(cfg.BlockCount)
 	total := entryStride * prefixCacheEntries

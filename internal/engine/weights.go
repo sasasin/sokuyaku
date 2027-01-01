@@ -217,7 +217,7 @@ func copyItemsCoalesced(ctx *vk.Context, cb *vk.CommandBuffer, staging *vk.Buffe
 
 func assembleLayers(cfg gguf.PLaMo3Config, tmap map[string]gpuTensor, kvBase uint64, maxCtx, maxBatch int) ([]gpuLayer, uint64) {
 	layers := make([]gpuLayer, cfg.BlockCount)
-	kvDim := uint64(cfg.HeadCountKV * cfg.ValueLength * 4)
+	kvDim := uint64(cfg.HeadCountKV * cfg.ValueLength * 2)
 	off := kvBase
 	for i := range cfg.BlockCount {
 		pfx := fmt.Sprintf("blk.%d.", i)
@@ -259,7 +259,7 @@ func assembleLayers(cfg gguf.PLaMo3Config, tmap map[string]gpuTensor, kvBase uin
 }
 
 func calcKVBytes(cfg gguf.PLaMo3Config, maxCtx, maxBatch int) uint64 {
-	kvDim := uint64(cfg.HeadCountKV * cfg.ValueLength * 4)
+	kvDim := uint64(cfg.HeadCountKV * cfg.ValueLength * 2)
 	var total uint64
 	for i := range cfg.BlockCount {
 		kvCap := uint64(maxCtx)
