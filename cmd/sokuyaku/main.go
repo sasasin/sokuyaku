@@ -15,6 +15,7 @@ var version = "dev"
 type cliOpts struct {
 	subcmd      string
 	model       string
+	draftModel  string
 	modelDir    string
 	modelPath   string
 	gpu         string
@@ -47,6 +48,7 @@ func printUsage() {
 
 オプション:
   --model SIZE             使用するモデルサイズ: 0.8b（既定）| 2b | 8b
+  --draft-model SIZE       Speculative Decoding 用のドラフトモデルサイズ: 0.8b | 2b | 8b | none（既定: 無効）
   --model-dir PATH         GGUF モデルのあるディレクトリ（既定: SOKUYAKU_MODEL_DIR または HF キャッシュ自動探索）
   --model-path PATH        GGUF モデルファイルを直接指定する
   --gpu SPEC               使用する Vulkan GPU（デバイス番号または名称の部分一致。既定: SOKUYAKU_GPU または自動選択）
@@ -93,11 +95,28 @@ func parseBoundedInt(flagName string, minVal, maxVal int, getVal func() (string,
 	return n, nil
 }
 
+func parseDraftModel(getVal func() (string, error)) (string, error) {
+	raw, err := getVal()
+	if err != nil {
+		return "", err
+	}
+	switch raw {
+	case "0.8b", "2b", "8b":
+		return raw, nil
+	case "none":
+		return "", nil
+	default:
+		return "", fmt.Errorf("不正な --draft-model 値: %s（0.8b | 2b | 8b | none を指定してください）", raw)
+	}
+}
+
 func applyFlag(opts *cliOpts, name string, getVal func() (string, error)) error {
 	var err error
 	switch name {
 	case "--model":
 		opts.model, err = getVal()
+	case "--draft-model":
+		opts.draftModel, err = parseDraftModel(getVal)
 	case "--model-dir":
 		opts.modelDir, err = getVal()
 	case "--model-path":

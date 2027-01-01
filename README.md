@@ -54,6 +54,7 @@ echo "The sensor did not respond within the timeout window." | sokuyaku
 # 言語・文体・モデルサイズ・出力ファイル指定
 echo "Hello world." | sokuyaku --model 2b --from en --to ja --form plain -o out.txt
 echo "こんにちは。" | sokuyaku --model 8b --to en --output out_en.txt
+echo "Software performance engineering starts with reliable measurement." | sokuyaku --model 8b --draft-model 0.8b
 
 # ローカルファイル / URL 翻訳（HTML / TXT / PDF / Markdown 自動判定、コードブロック・画像・インラインコード保持）
 sokuyaku README.md -o README.ja.md
@@ -67,6 +68,7 @@ echo "Hello world." | sokuyaku --profile --cpuprofile cpu.prof --memprofile mem.
 
 # HTTP サーバ常駐起動（sakutto Local server backend 互換）
 sokuyaku serve --model 0.8b --listen 127.0.0.1:8080
+sokuyaku serve --model 8b --draft-model 0.8b --listen 127.0.0.1:8080
 
 # 環境診断（Vulkan デバイス・Compute POST・モデル自動探索の確認）
 sokuyaku doctor
@@ -90,6 +92,7 @@ sokuyaku --help
 ### 主なオプション
 
 - `--model`: 使用するモデルサイズ（`0.8b` 既定 / `2b` / `8b`）
+- `--draft-model`: Speculative Decoding 用のドラフトモデルサイズ（`0.8b` / `2b` / `8b` / `none`、既定: 無効。Greedy 一致保証、単一ストリーム動作）
 - `--model-dir`: GGUF モデル探索ディレクトリ
 - `--model-path`: GGUF モデルファイルを直接指定
 - `--gpu`: 使用する Vulkan GPU（デバイス番号または名称の部分一致）

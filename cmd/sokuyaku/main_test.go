@@ -6,7 +6,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/sasasin/sokuyaku/internal/benchdata"
 	"github.com/sasasin/sokuyaku/internal/pfml3"
 )
 
@@ -68,6 +70,25 @@ func TestParseArgsAndRun(t *testing.T) {
 			t.Fatalf("expected error for --max-batch %s", bad)
 		}
 	}
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--draft-model", "0.8b"}, "0.8b"},
+		{[]string{"--draft-model=2b"}, "2b"},
+		{[]string{"--draft-model", "8b"}, "8b"},
+		{[]string{"--draft-model", "none"}, ""},
+	} {
+		got, err := parseArgs(tc.args)
+		if err != nil || got.draftModel != tc.want {
+			t.Fatalf("parseArgs(%v) = (%q, %v), want (%q, nil)", tc.args, got.draftModel, err, tc.want)
+		}
+	}
+	for _, bad := range []string{"1b", "invalid"} {
+		if _, err := parseArgs([]string{"--draft-model", bad}); err == nil {
+			t.Fatalf("expected error for --draft-model %s", bad)
+		}
+	}
 }
 
 func TestCLIStopFilter(t *testing.T) {
@@ -115,5 +136,100 @@ func TestTranslateCLIWithVulkan08B(t *testing.T) {
 	}
 	if strings.TrimSpace(string(raw)) == "" || strings.Contains(string(raw), "<|plamo:") {
 		t.Fatalf("unexpected file translation: %q", string(raw))
+	}
+}
+
+func TestTranslateCLISpeculativeExactMatch08B(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires Vulkan GPU and 0.8b model")
+	}
+	runPair := func(input string, useFile bool) (base, spec string) {
+		t.Helper()
+		tmpDir := t.TempDir()
+		runOne := func(extra []string) string {
+			args := append([]string{"--model", "0.8b", "--from", "en", "--to", "ja", "--form", "plain", "--max-tokens", "128"}, extra...)
+			var inBuf *strings.Reader
+			var outFile string
+			if useFile {
+				inPath := filepath.Join(tmpDir, "in.txt")
+				outFile = filepath.Join(tmpDir, "out.txt")
+				if err := os.WriteFile(inPath, []byte(input), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				args = append(args, "-o", outFile, inPath)
+				inBuf = strings.NewReader("")
+			} else {
+				inBuf = strings.NewReader(input)
+			}
+			opts, err := parseArgs(args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var stdout bytes.Buffer
+			if code := runTranslate(opts, inBuf, &stdout); code != 0 {
+				t.Fatalf("runTranslate(%v) exited %d", args, code)
+			}
+			if useFile {
+				raw, err := os.ReadFile(outFile)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return string(raw)
+			}
+			return stdout.String()
+		}
+		return runOne(nil), runOne([]string{"--draft-model", "0.8b"})
+	}
+
+	b1, s1 := runPair("The sensor did not respond within the timeout window.\n", false)
+	if b1 != s1 {
+		t.Fatalf("plain stdin mismatch:\nbase=%q\nspec=%q", b1, s1)
+	}
+	twoPara := "The sensor did not respond within the timeout window.\n\nKeep the codebase lean and maintainable.\n"
+	b2, s2 := runPair(twoPara, true)
+	if b2 != s2 {
+		t.Fatalf("2-paragraph file mismatch:\nbase=%q\nspec=%q", b2, s2)
+	}
+}
+
+func TestTranslateCLISpeculative2BAnd8BExactMatch(t *testing.T) {
+	if testing.Short() || os.Getenv("SOKUYAKU_FULL_GATE") != "1" {
+		t.Skip("set SOKUYAKU_FULL_GATE=1 (and omit -short) to run 2b/8b speculative CLI parity tests")
+	}
+	var longText string
+	for _, c := range benchdata.Corpus() {
+		if c.ID == "en_ja_long" {
+			longText = c.SourceText
+			break
+		}
+	}
+	if longText == "" {
+		t.Fatal("en_ja_long missing from benchdata.Corpus()")
+	}
+	for _, model := range []string{"2b", "8b"} {
+		t.Run(model, func(t *testing.T) {
+			runOne := func(draft string) (string, time.Duration) {
+				args := []string{"--model", model, "--from", "en", "--to", "ja", "--form", "plain", "--max-tokens", "512"}
+				if draft != "" {
+					args = append(args, "--draft-model", draft)
+				}
+				opts, err := parseArgs(args)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var stdout bytes.Buffer
+				t0 := time.Now()
+				if code := runTranslate(opts, strings.NewReader(longText+"\n"), &stdout); code != 0 {
+					t.Fatalf("runTranslate(%v) exited %d", args, code)
+				}
+				return stdout.String(), time.Since(t0)
+			}
+			baseOut, baseDur := runOne("")
+			specOut, specDur := runOne("0.8b")
+			if baseOut != specOut {
+				t.Fatalf("[%s] CLI speculative mismatch:\nbase=%q\nspec=%q", model, baseOut, specOut)
+			}
+			t.Logf("[CLI_SPEC] target=%s exact_match=true base_wall=%s spec_wall=%s (includes model load)", model, baseDur.Round(time.Millisecond), specDur.Round(time.Millisecond))
+		})
 	}
 }
