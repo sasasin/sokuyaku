@@ -105,3 +105,12 @@ DEALINGS IN THE MATERIALS.
 - **Copyright**: `Copyright (c) jammaru`
 
 `sokuyaku serve` implements HTTP protocol compatibility with sakutto's Local server backend (`GET /v1/models`, raw `POST /v1/completions` SSE streaming with PFML3 prompts, `stop: ["<|plamo:tag|>", "<|plamo:bos|>"]`, `finish_reason: "stop"`, and CORS). No source code from `jammaru/sakutto` is copied into this repository.
+
+---
+
+## yuin/goldmark
+
+- **Repository**: https://github.com/yuin/goldmark
+- **License**: MIT License
+- **Copyright**: `Copyright (c) 2019 Yusuke Inuzuka`
+- **Usage**: Pure-Go Markdown AST parser and renderer used exclusively inside `internal/docconv/`.
