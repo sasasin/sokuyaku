@@ -55,7 +55,7 @@ func TestForwardVerifyParityAndRollback08B(t *testing.T) {
 	if err != nil {
 		t.Skipf("0.8b model not cached: %v", err)
 	}
-	eng, err := LoadModel(Options{ModelPath: modelPath, MaxContext: 4096, MaxBatch: 1, MaxVerify: MaxBatchLimit})
+	eng, err := LoadModel(Options{ModelPath: modelPath, MaxContext: 4096, MaxBatch: 1, MaxVerify: MaxVerifyLimit})
 	if err != nil {
 		t.Fatalf("LoadModel: %v", err)
 	}
@@ -65,7 +65,7 @@ func TestForwardVerifyParityAndRollback08B(t *testing.T) {
 	if _, err := eng.ForwardVerify(nil, 0, 0, false); err == nil {
 		t.Fatal("expected error for empty verify slice")
 	}
-	if _, err := eng.ForwardVerify(make([]int32, MaxBatchLimit+1), 0, 0, false); err == nil {
+	if _, err := eng.ForwardVerify(make([]int32, MaxVerifyLimit+1), 0, 0, false); err == nil {
 		t.Fatal("expected error for oversized verify slice")
 	}
 	if _, err := eng.ForwardVerify([]int32{1}, 0, 1, false); err == nil {
@@ -176,7 +176,7 @@ func TestForwardVerifyParity2BAnd8B(t *testing.T) {
 			if err != nil {
 				t.Skipf("%s model not cached: %v", size, err)
 			}
-			eng, err := LoadModel(Options{ModelPath: modelPath, MaxContext: 4096, MaxBatch: 1, MaxVerify: MaxBatchLimit})
+			eng, err := LoadModel(Options{ModelPath: modelPath, MaxContext: 4096, MaxBatch: 1, MaxVerify: MaxVerifyLimit})
 			if err != nil {
 				t.Fatalf("LoadModel(%s): %v", size, err)
 			}

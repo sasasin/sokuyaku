@@ -32,12 +32,21 @@ func (e *Engine) recordCoopMMVQ(cb *vk.CommandBuffer, w gpuTensor, xBDA, yBDA ui
 }
 
 func (e *Engine) useCoopMMVQ(batch uint32) bool {
-	return batch >= 4 && batch <= 16 && e.Config.EmbeddingLength >= 2560 && e.pipes.coopMMVQQ4K != nil && e.pipes.coopMMVQQ6K != nil
+	if e.pipes.coopMMVQQ4K == nil || e.pipes.coopMMVQQ6K == nil {
+		return false
+	}
+	if batch > maxFP32Batch && batch <= 16 {
+		return true
+	}
+	return batch >= 4 && batch <= maxFP32Batch && e.Config.EmbeddingLength >= 2560
 }
 
 func (e *Engine) recordMatVecBatch(cb *vk.CommandBuffer, w gpuTensor, xBDA, yBDA uint64, batch uint32, allowCoop bool) error {
 	if allowCoop && e.useCoopMMVQ(batch) {
 		return e.recordCoopMMVQ(cb, w, xBDA, yBDA, batch)
+	}
+	if batch > maxFP32Batch {
+		return fmt.Errorf("FP32 batched matvec batch %d exceeds limit %d", batch, maxFP32Batch)
 	}
 	gx := (w.rows + 15) / 16
 	switch w.typ {
@@ -228,9 +237,12 @@ func (e *Engine) recordBatchGraph(cb *vk.CommandBuffer, batch uint32, wantLogits
 }
 
 func (e *Engine) getOrRecordBatchCB(batch uint32, allowCoop bool) (*vk.CommandBuffer, error) {
-	cache := &e.decodeBatchCB
+	cache := e.decodeBatchCB[:]
 	if !allowCoop {
-		cache = &e.verifyBatchCB
+		if batch > maxFP32Batch {
+			return nil, fmt.Errorf("FP32 verify batch %d exceeds limit %d", batch, maxFP32Batch)
+		}
+		cache = e.verifyBatchCB[:]
 	}
 	if cb := cache[batch]; cb != nil {
 		return cb, nil

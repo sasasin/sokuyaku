@@ -65,6 +65,51 @@ func TestBatch1vsBatch8ExactMatch(t *testing.T) {
 	t.Logf("B=1 vs B=8 exact token-for-token match across %d concurrent sequences", len(cases))
 }
 
+func TestBatch1vsBatch16ExactMatch(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU batch parity test in -short mode")
+	}
+	modelPath, err := modelpath.Resolve(modelpath.Options{Size: "0.8b"})
+	if err != nil {
+		t.Skipf("0.8b model not cached: %v", err)
+	}
+	eng, err := LoadModel(Options{ModelPath: modelPath, MaxContext: 4096, MaxBatch: MaxBatchLimit})
+	if err != nil {
+		t.Fatalf("LoadModel: %v", err)
+	}
+	defer eng.Close()
+
+	g := loadGolden08B(t)
+	base := g.Entries[:8]
+	want := make([][]int32, len(base))
+	for i, tc := range base {
+		res, err := eng.Generate(context.Background(), GenerateRequest{PromptIDs: tc.TokenIDs, MaxTokens: 48})
+		if err != nil {
+			t.Fatalf("B=1 [%s]: %v", tc.ID, err)
+		}
+		want[i] = res.Tokens
+	}
+
+	sched := NewBatchScheduler(eng)
+	defer sched.Close()
+
+	const nSeq = 16
+	reqs := make([]GenerateRequest, nSeq)
+	for i := range nSeq {
+		reqs[i] = GenerateRequest{PromptIDs: base[i%len(base)].TokenIDs, MaxTokens: 48}
+	}
+	got, err := sched.GenerateAll(context.Background(), reqs)
+	if err != nil {
+		t.Fatalf("GenerateAll B=16: %v", err)
+	}
+	for i := range nSeq {
+		if !slices.Equal(got[i].Tokens, want[i%len(base)]) {
+			t.Fatalf("B=16 [%d/%s] mismatch vs B=1:\n  got =%v\n  want=%v", i, base[i%len(base)].ID, got[i].Tokens, want[i%len(base)])
+		}
+	}
+	t.Logf("B=1 vs B=16 exact token-for-token match across %d concurrent sequences", nSeq)
+}
+
 func TestBatchSchedulerCancellation(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping GPU batch cancel test in -short mode")

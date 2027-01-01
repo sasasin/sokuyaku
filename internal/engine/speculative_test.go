@@ -18,7 +18,7 @@ func TestSpeculativeSelf08BExactMatch(t *testing.T) {
 		t.Skipf("0.8b model not cached: %v", err)
 	}
 	se, err := LoadSpeculativeModel(
-		Options{ModelPath: modelPath, MaxContext: 4096, MaxBatch: 1, MaxVerify: MaxBatchLimit},
+		Options{ModelPath: modelPath, MaxContext: 4096, MaxBatch: 1, MaxVerify: MaxVerifyLimit},
 		Options{ModelPath: modelPath, MaxContext: 4096},
 	)
 	if err != nil {
@@ -109,7 +109,7 @@ func TestSpeculative2BAnd8BParityAndSpeed(t *testing.T) {
 				t.Skipf("%s model not cached: %v", size, err)
 			}
 			se, err := LoadSpeculativeModel(
-				Options{ModelPath: targetPath, MaxContext: 4096, MaxBatch: 1, MaxVerify: MaxBatchLimit},
+				Options{ModelPath: targetPath, MaxContext: 4096, MaxBatch: 1, MaxVerify: MaxVerifyLimit},
 				Options{ModelPath: draftPath, MaxContext: 4096},
 			)
 			if err != nil {

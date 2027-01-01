@@ -3,8 +3,8 @@ package engine
 import "fmt"
 
 func (e *Engine) validateVerifyArgs(tokens []int32, startPos, slot int) error {
-	if len(tokens) == 0 || len(tokens) > e.MaxVerify {
-		return fmt.Errorf("verify length %d out of range [1, %d]", len(tokens), e.MaxVerify)
+	if len(tokens) == 0 || len(tokens) > e.MaxVerify || len(tokens) > maxFP32Batch {
+		return fmt.Errorf("verify length %d out of range [1, %d]", len(tokens), min(e.MaxVerify, maxFP32Batch))
 	}
 	if startPos < 0 || startPos+len(tokens) > e.MaxCtx {
 		return fmt.Errorf("verify range [%d, %d) exceeds max context %d", startPos, startPos+len(tokens), e.MaxCtx)

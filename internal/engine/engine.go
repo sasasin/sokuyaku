@@ -14,7 +14,13 @@ import (
 )
 
 // MaxBatchLimit is the maximum concurrent slot count supported by batched GPU kernels.
-const MaxBatchLimit = 8
+const MaxBatchLimit = 16
+
+// MaxVerifyLimit is the maximum batch width supported by strict FP32 batched verification kernels.
+const MaxVerifyLimit = 8
+
+// maxFP32Batch mirrors MaxVerifyLimit for FP32 batched matvec kernel limits.
+const maxFP32Batch = MaxVerifyLimit
 
 // prefillMaxT is the maximum prompt chunk size processed in a single CoopMat prefill command buffer.
 const prefillMaxT = 512
@@ -66,7 +72,7 @@ type Engine struct {
 	cb            *vk.CommandBuffer
 	decodeCB      *vk.CommandBuffer
 	decodeBatchCB [MaxBatchLimit + 1]*vk.CommandBuffer
-	verifyBatchCB [MaxBatchLimit + 1]*vk.CommandBuffer
+	verifyBatchCB [maxFP32Batch + 1]*vk.CommandBuffer
 	weights       *vk.Buffer
 	kvBuf         *vk.Buffer
 	scratch       scratchBuffers
@@ -186,9 +192,12 @@ func LoadModel(opts Options) (*Engine, error) {
 	if maxBatch > MaxBatchLimit {
 		return nil, fmt.Errorf("max batch %d exceeds limit %d", maxBatch, MaxBatchLimit)
 	}
-	maxVerify := max(maxBatch, opts.MaxVerify)
-	if maxVerify > MaxBatchLimit {
-		return nil, fmt.Errorf("max verify %d exceeds limit %d", maxVerify, MaxBatchLimit)
+	maxVerify := opts.MaxVerify
+	if maxVerify <= 0 {
+		maxVerify = min(maxBatch, maxFP32Batch)
+	}
+	if maxVerify > maxFP32Batch {
+		return nil, fmt.Errorf("max verify %d exceeds limit %d", maxVerify, maxFP32Batch)
 	}
 	e := &Engine{MaxCtx: opts.MaxContext, MaxBatch: maxBatch, MaxVerify: maxVerify}
 	t0 := time.Now()
@@ -276,6 +285,9 @@ func (e *Engine) initLoadGPU(opts Options, gf *gguf.File) error {
 	if e.pipes, err = NewPipelines(e.ctx); err != nil {
 		return err
 	}
+	if e.MaxBatch > maxFP32Batch && (e.pipes.coopMMVQQ4K == nil || e.pipes.coopMMVQQ6K == nil) {
+		return fmt.Errorf("max batch %d requires cooperative matrix MMVQ pipelines", e.MaxBatch)
+	}
 	e.loadProf.PipelineBuildMS = float64(time.Since(tPipe).Microseconds()) / 1000.0
 
 	tUp := time.Now()
@@ -294,7 +306,7 @@ func (e *Engine) initLoadGPU(opts Options, gf *gguf.File) error {
 	}
 	e.layers, _ = assembleLayers(e.Config, tmap, e.kvBuf.BDA, e.MaxCtx, e.MaxBatch)
 
-	if e.scratch, err = allocScratch(e.ctx, e.Config, e.MaxVerify); err != nil {
+	if e.scratch, err = allocScratch(e.ctx, e.Config, max(e.MaxBatch, e.MaxVerify)); err != nil {
 		return err
 	}
 	if opts.EnablePrefixCache {

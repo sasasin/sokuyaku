@@ -275,6 +275,7 @@ func formatDiff(baseDir, curDir string) (string, error) {
 		"load_ms", "prefill_tps", "prefill_512_tps", "prefill_2048_tps",
 		"decode_tps_b1", "decode_tps_b8", "ttft_ms",
 		"b8_wall_ms", "b8_agg_decode_tps", "b8_uniform_decode_tps", "b8_avg_ttft_ms",
+		"b16_wall_ms", "b16_agg_decode_tps", "b16_uniform_decode_tps", "b16_avg_ttft_ms",
 	} {
 		bv, bok := bm.Custom[k]
 		cv, cok := cm.Custom[k]
