@@ -53,6 +53,27 @@ func recordGenProfile(p *profile.SessionProfile, promptLen int, res *GenerateRes
 	}
 }
 
+func (e *Engine) prefillPrompt(ctx context.Context, promptIDs []int32) (int32, error) {
+	if e.HasCoopMat() && len(promptIDs) >= 2 {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		return e.ForwardPrefill(promptIDs, 0, 0, false, true)
+	}
+	var nextTok int32
+	var err error
+	for pos, tok := range promptIDs {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		nextTok, err = e.ForwardStepEx(tok, pos, false, pos == len(promptIDs)-1)
+		if err != nil {
+			return 0, err
+		}
+	}
+	return nextTok, nil
+}
+
 // Generate performs greedy decoding for req while honoring ctx cancellation between steps.
 func (e *Engine) Generate(ctx context.Context, req GenerateRequest) (*GenerateResult, error) {
 	if len(req.PromptIDs) == 0 {
@@ -71,19 +92,13 @@ func (e *Engine) Generate(ctx context.Context, req GenerateRequest) (*GenerateRe
 
 	res := &GenerateResult{FinishReason: "length"}
 	tStart := time.Now()
-	var nextTok int32
-	var err error
-	for pos, tok := range req.PromptIDs {
+	nextTok, err := e.prefillPrompt(ctx, req.PromptIDs)
+	if err != nil {
 		if ctx.Err() != nil {
 			res.FinishReason = "cancelled"
 			recordGenProfile(req.Profile, len(req.PromptIDs), res)
-			return res, ctx.Err()
 		}
-		needArgmax := pos == len(req.PromptIDs)-1
-		nextTok, err = e.ForwardStepEx(tok, pos, false, needArgmax)
-		if err != nil {
-			return nil, err
-		}
+		return res, err
 	}
 	res.PrefillMS = float64(time.Since(tStart).Microseconds()) / 1000.0
 	res.TTFTMS = res.PrefillMS

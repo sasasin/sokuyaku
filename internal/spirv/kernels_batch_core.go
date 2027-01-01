@@ -153,31 +153,26 @@ func BuildRMSNormBatch() []uint32 {
 	return kb.EndMain()
 }
 
-// BuildPostNormAddBatch computes res[b, i] += rmsnorm(x[b])[i] * w[i].
+// BuildPostNormAddRMSNormBatch fuses res[b,i] += rmsnorm(x[b])[i]*wPost[i] with out[b,i] = rmsnorm(res[b])[i]*wNorm[i].
 // Dispatch: gx = 1, gy = Batch, gz = 1, local_size_x = 256.
-func BuildPostNormAddBatch() []uint32 {
-	types := []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeF32}
-	offsets := []uint32{0, 8, 16, 24, 28}
+func BuildPostNormAddRMSNormBatch() []uint32 {
+	types := []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeF32}
+	offsets := []uint32{0, 8, 16, 24, 32, 40, 44}
 	kb := NewKernelBuilder(256, types, offsets, true)
 	smem, ptrElem := kb.DeclareWorkgroupF32(8)
 	kb.BeginMain(256)
 
-	resF32 := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(0, kb.TU64))
-	xF32 := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(1, kb.TU64))
-	wF32 := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(2, kb.TU64))
-	n := kb.LoadPC(3, kb.TU32)
-	eps := kb.LoadPC(4, kb.TF32)
-	tid := kb.LocalIdx()
-	base := kb.IMul(kb.WGIdY(), n)
-	c256 := kb.M.ConstantU32(kb.TU32, 256)
-
-	inv := emitWGInvRMSOffset(kb, normSMEM{smem, ptrElem}, normRowArgs{xF32: xF32, base: base, n: n, eps: eps, tid: tid})
-	kb.ForU32DontUnroll(tid, n, c256, func(i uint32) {
-		idx := kb.IAdd(base, i)
-		rv := kb.LoadF32(resF32, idx)
-		xv := kb.LoadF32(xF32, idx)
-		wv := kb.LoadF32(wF32, i)
-		kb.StoreF32(resF32, idx, kb.FMA(kb.FMul(xv, inv), wv, rv))
+	n := kb.LoadPC(5, kb.TU32)
+	emitPostNormAddRMSNorm(kb, normSMEM{smem, ptrElem}, fusedNormArgs{
+		resF32: kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(0, kb.TU64)),
+		xF32:   kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(1, kb.TU64)),
+		wPost:  kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(2, kb.TU64)),
+		wNorm:  kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(3, kb.TU64)),
+		outF32: kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(4, kb.TU64)),
+		base:   kb.IMul(kb.WGIdY(), n),
+		n:      n,
+		eps:    kb.LoadPC(6, kb.TF32),
+		tid:    kb.LocalIdx(),
 	})
 	return kb.EndMain()
 }

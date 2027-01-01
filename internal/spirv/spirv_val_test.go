@@ -19,7 +19,7 @@ func allProdKernelCases() []prodKernelCase {
 		{"copy_f32", BuildCopyF32, CopyF32PC{}},
 		{"embed_q4k", BuildEmbedLookupQ4K, EmbedQ4KPC{}},
 		{"rmsnorm", BuildRMSNorm, RMSNormPC{}},
-		{"post_norm_add", BuildPostNormAdd, PostNormAddPC{}},
+		{"post_norm_add_rmsnorm", BuildPostNormAddRMSNorm, PostNormAddRMSNormPC{}},
 		{"matvec_q4k", BuildMatVecQ4K, MatVecQ4KPC{}},
 		{"matvec_q6k", BuildMatVecQ6K, MatVecQ6KPC{}},
 		{"qk_norm_rope_kv", BuildQKNormRoPEKV, QKNormRoPEKVPC{}},
@@ -29,7 +29,7 @@ func allProdKernelCases() []prodKernelCase {
 		{"argmax_stage2", BuildArgmaxStage2, ArgmaxStage2PC{}},
 		{"embed_q4k_batch", BuildEmbedLookupQ4KBatch, EmbedQ4KBatchPC{}},
 		{"rmsnorm_batch", BuildRMSNormBatch, RMSNormPC{}},
-		{"post_norm_add_batch", BuildPostNormAddBatch, PostNormAddPC{}},
+		{"post_norm_add_rmsnorm_batch", BuildPostNormAddRMSNormBatch, PostNormAddRMSNormPC{}},
 		{"matvec_q4k_batch", BuildMatVecQ4KBatch, MatVecQ4KBatchPC{}},
 		{"matvec_q6k_batch", BuildMatVecQ6KBatch, MatVecQ6KBatchPC{}},
 		{"qk_norm_rope_kv_batch", BuildQKNormRoPEKVBatch, QKNormRoPEKVBatchPC{}},
@@ -37,6 +37,8 @@ func allProdKernelCases() []prodKernelCase {
 		{"swiglu_batch", BuildSwiGLUBatch, SwiGLUPC{}},
 		{"argmax_stage1_batch", BuildArgmaxStage1Batch, ArgmaxStage1PC{}},
 		{"argmax_stage2_batch", BuildArgmaxStage2Batch, ArgmaxStage2PC{}},
+		{"coop_matmul_q4k", BuildCoopMatMulQ4K, CoopMatMulPC{}},
+		{"coop_matmul_q6k", BuildCoopMatMulQ6K, CoopMatMulPC{}},
 	}
 }
 

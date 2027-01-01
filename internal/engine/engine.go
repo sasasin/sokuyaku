@@ -16,6 +16,9 @@ import (
 // MaxBatchLimit is the maximum concurrent slot count supported by batched GPU kernels.
 const MaxBatchLimit = 8
 
+// prefillMaxT is the maximum prompt chunk size processed in a single CoopMat prefill command buffer.
+const prefillMaxT = 64
+
 // Options configures loading a PLaMo 3 Translate model on Vulkan.
 type Options struct {
 	ModelPath     string
@@ -88,30 +91,31 @@ func allocScratch(ctx *vk.Context, cfg gguf.PLaMo3Config, maxBatch int) (scratch
 		return cur
 	}
 	b := uint64(maxBatch)
+	wb := uint64(max(maxBatch, prefillMaxT))
 	d := uint64(cfg.EmbeddingLength)
 	qDim := uint64(cfg.HeadCount * cfg.KeyLength)
 	kvDim := uint64(cfg.HeadCountKV * cfg.ValueLength)
 	dFF := uint64(cfg.FFNLength)
 	vocab := uint64(cfg.VocabSize)
 
-	hOff := bump(b * d)
-	nOff := bump(b * d)
-	qkvOff := bump(b * (qDim + 2*kvDim))
-	aoOff := bump(b * qDim)
-	poOff := bump(b * d)
-	guOff := bump(b * 2 * dFF)
-	actOff := bump(b * dFF)
+	hOff := bump(wb * d)
+	nOff := bump(wb * d)
+	qkvOff := bump(wb * (qDim + 2*kvDim))
+	aoOff := bump(wb * qDim)
+	poOff := bump(wb * d)
+	guOff := bump(wb * 2 * dFF)
+	actOff := bump(wb * dFF)
 	logOff := bump(b * vocab)
 	s1vOff := bump(b * 256)
 	s1iOff := bump(b * 256)
 	outOff := bump(b)
-	metaOff := bump(b * 4)
+	metaOff := bump(wb * 4)
 
 	buf, err := ctx.CreateBuffer(off, vk.BufUsageStorage|vk.BufUsageBDA|vk.BufUsageTransferSrc|vk.BufUsageTransferDst, vk.MemPropDeviceLocal, 0)
 	if err != nil {
 		return s, fmt.Errorf("alloc scratch (%d bytes): %w", off, err)
 	}
-	hostMeta, err := ctx.CreateBuffer(b*16, vk.BufUsageTransferSrc, vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
+	hostMeta, err := ctx.CreateBuffer(wb*16, vk.BufUsageTransferSrc, vk.MemPropHostVisible|vk.MemPropHostCoherent, 0)
 	if err != nil {
 		ctx.DestroyBuffer(buf)
 		return s, fmt.Errorf("alloc host batch meta: %w", err)
@@ -156,7 +160,7 @@ func allocScratch(ctx *vk.Context, cfg gguf.PLaMo3Config, maxBatch int) (scratch
 		attnOut: buf.BDA + aoOff, projOut: buf.BDA + poOff, ffnGU: buf.BDA + guOff,
 		ffnAct: buf.BDA + actOff, logits: buf.BDA + logOff,
 		stage1Val: buf.BDA + s1vOff, stage1Idx: buf.BDA + s1iOff, argmaxOut: buf.BDA + outOff,
-		meta: buf.BDA + metaOff, hostMeta: hostMeta, metaPtr: unsafe.Slice((*uint32)(mp), maxBatch*4),
+		meta: buf.BDA + metaOff, hostMeta: hostMeta, metaPtr: unsafe.Slice((*uint32)(mp), int(wb*4)),
 		hostOut: hostOut, hostTok: (*uint32)(hp), hostToks: unsafe.Slice((*uint32)(hp), maxBatch),
 		hostLogit: hostLogit, logitsPtr: unsafe.Slice((*float32)(lp), int(b*vocab)),
 	}
@@ -262,6 +266,11 @@ func LoadModel(opts Options) (*Engine, error) {
 	}
 	e.loadProf.WeightUploadMS = float64(time.Since(tUp).Microseconds()) / 1000.0
 	return e, nil
+}
+
+// HasCoopMat reports whether FP16 Cooperative Matrix prefill pipelines are active.
+func (e *Engine) HasCoopMat() bool {
+	return e != nil && e.pipes != nil && e.pipes.coopMatMulQ4K != nil && e.pipes.coopMatMulQ6K != nil
 }
 
 // GPUName returns the active Vulkan device name.
