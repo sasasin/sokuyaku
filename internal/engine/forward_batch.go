@@ -16,6 +16,12 @@ type BatchItem struct {
 	Slot  int
 }
 
+func attnGroupedGridX(nHead, nHeadKV uint32) uint32 {
+	groupSize := nHead / nHeadKV
+	subGroups := (groupSize + 3) / 4
+	return nHeadKV * subGroups
+}
+
 func (e *Engine) recordCoopMMVQ(cb *vk.CommandBuffer, w gpuTensor, xBDA, yBDA uint64, batch uint32) error {
 	gx := (w.rows + 63) / 64
 	pc := spirv.CoopMatMulPC{AddrW: w.bda, AddrX: xBDA, AddrY: yBDA, Rows: w.rows, Cols: w.cols, BatchT: batch}
@@ -97,7 +103,7 @@ func (e *Engine) recordLayerBatch(cb *vk.CommandBuffer, lw *gpuLayer, nextNorm u
 		AddrMeta: e.scratch.meta, NHead: nHead, NHeadKV: nKV, KVCap: lw.kvCap,
 		KVWindow: lw.kvWindow, SlotStride: slotStride, AttnScale: sc,
 	}
-	e.ctx.CmdBindDispatch(cb, e.pipes.attentionGQABatch, unsafe.Pointer(&attnPC), uint32(unsafe.Sizeof(attnPC)), [3]uint32{nHead, batch, 1})
+	e.ctx.CmdBindDispatch(cb, e.pipes.attentionGQABatch, unsafe.Pointer(&attnPC), uint32(unsafe.Sizeof(attnPC)), [3]uint32{attnGroupedGridX(nHead, nKV), batch, 1})
 	e.ctx.CmdBarrierCompute(cb)
 
 	if err := e.recordMatVecBatch(cb, lw.wo, e.scratch.attnOut, e.scratch.projOut, batch, allowCoop); err != nil {

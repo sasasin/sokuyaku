@@ -5,6 +5,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/sasasin/sokuyaku/internal/modelpath"
 )
@@ -108,6 +109,68 @@ func TestBatch1vsBatch16ExactMatch(t *testing.T) {
 		}
 	}
 	t.Logf("B=1 vs B=16 exact token-for-token match across %d concurrent sequences", nSeq)
+}
+
+func TestAttentionGQAGroupedLongContext08B(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping long-context GPU attention test in -short mode")
+	}
+	modelPath, err := modelpath.Resolve(modelpath.Options{Size: "0.8b"})
+	if err != nil {
+		t.Skipf("0.8b model not cached: %v", err)
+	}
+	eng, err := LoadModel(Options{ModelPath: modelPath, MaxContext: 4096, MaxBatch: MaxBatchLimit})
+	if err != nil {
+		t.Fatalf("LoadModel: %v", err)
+	}
+	defer eng.Close()
+
+	g := loadGolden08B(t)
+	prompt := makeRepeatedPrompt(g.Entries[4].TokenIDs, 2048)
+	const nSeq = 16
+	const genToks = 8
+
+	firstTok, err := eng.ForwardPrefill(prompt, 0, 0, false, true)
+	if err != nil {
+		t.Fatalf("B=1 ForwardPrefill: %v", err)
+	}
+	want := make([]int32, genToks)
+	cur := firstTok
+	for i := range genToks {
+		want[i] = cur
+		if i+1 < genToks {
+			cur, err = eng.ForwardStep(cur, len(prompt)+i, false)
+			if err != nil {
+				t.Fatalf("B=1 ForwardStep[%d]: %v", i, err)
+			}
+		}
+	}
+
+	// Prefill all 16 slots at identical length 2048, then compare B=16 decode steps.
+	for slot := range nSeq {
+		if _, err := eng.ForwardPrefill(prompt, 0, slot, false, slot == 0); err != nil {
+			t.Fatalf("B=16 ForwardPrefill slot=%d: %v", slot, err)
+		}
+	}
+	items := make([]BatchItem, nSeq)
+	for slot := range nSeq {
+		items[slot] = BatchItem{Token: firstTok, Pos: len(prompt), Slot: slot}
+	}
+	t0 := time.Now()
+	for step := range genToks - 1 {
+		nextToks, err := eng.ForwardBatchStepEx(items, false, true)
+		if err != nil {
+			t.Fatalf("B=16 step %d: %v", step, err)
+		}
+		for slot := range nSeq {
+			if nextToks[slot] != want[step+1] {
+				t.Fatalf("long-ctx B=16 slot=%d step=%d got=%d want=%d", slot, step, nextToks[slot], want[step+1])
+			}
+			items[slot] = BatchItem{Token: nextToks[slot], Pos: len(prompt) + step + 1, Slot: slot}
+		}
+	}
+	stepUS := float64(time.Since(t0).Microseconds()) / float64(genToks-1)
+	t.Logf("[ATTN_GQA_LONG] model=0.8b pos=2048 B=16 step_us=%.1f (exact match across %d slots)", stepUS, nSeq)
 }
 
 func TestBatchSchedulerCancellation(t *testing.T) {
