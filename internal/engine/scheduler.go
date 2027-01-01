@@ -8,11 +8,13 @@ import (
 )
 
 type schedOutcome struct {
+	idx int
 	res *GenerateResult
 	err error
 }
 
 type schedReq struct {
+	idx        int
 	ctx        context.Context
 	req        GenerateRequest
 	stops      map[int32]bool
@@ -107,6 +109,66 @@ func (s *BatchScheduler) Generate(ctx context.Context, req GenerateRequest) (*Ge
 	return out.res, out.err
 }
 
+// GenerateAll enqueues reqs atomically in one lock acquisition so Wave 1 fills all
+// available batch slots together and refills stay bubble-free.
+func (s *BatchScheduler) GenerateAll(ctx context.Context, reqs []GenerateRequest) ([]*GenerateResult, error) {
+	if len(reqs) == 0 {
+		return nil, nil
+	}
+	srs := make([]*schedReq, len(reqs))
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan schedOutcome, len(reqs))
+
+	for i, req := range reqs {
+		if len(req.PromptIDs) == 0 {
+			return nil, fmt.Errorf("prompt[%d] tokens must not be empty", i)
+		}
+		if req.MaxTokens <= 0 {
+			req.MaxTokens = 512
+		}
+		if len(req.PromptIDs)+req.MaxTokens > s.eng.MaxCtx {
+			return nil, fmt.Errorf("prompt[%d] (%d) + max_tokens (%d) exceeds max context (%d)", i, len(req.PromptIDs), req.MaxTokens, s.eng.MaxCtx)
+		}
+		stops := req.StopTokenIDs
+		if stops == nil {
+			stops = s.eng.defaultStopIDs()
+		}
+		srs[i] = &schedReq{
+			idx:   i,
+			ctx:   runCtx,
+			req:   req,
+			stops: stops,
+			res:   &GenerateResult{FinishReason: "length"},
+			done:  done,
+		}
+	}
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("scheduler closed")
+	}
+	s.pending = append(s.pending, srs...)
+	s.cond.Signal()
+	s.mu.Unlock()
+
+	results := make([]*GenerateResult, len(reqs))
+	var firstErr error
+	for range len(reqs) {
+		out := <-done
+		results[out.idx] = out.res
+		if out.err != nil && firstErr == nil {
+			firstErr = out.err
+			cancel()
+		}
+	}
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	return results, nil
+}
+
 func (s *BatchScheduler) finishReq(r *schedReq, err error) {
 	if r.res.PrefillMS == 0 && !r.tStart.IsZero() {
 		r.res.PrefillMS = float64(time.Since(r.tStart).Microseconds()) / 1000.0
@@ -116,7 +178,7 @@ func (s *BatchScheduler) finishReq(r *schedReq, err error) {
 		r.res.DecodeMS = float64(time.Since(r.tDecode).Microseconds()) / 1000.0
 	}
 	recordGenProfile(r.req.Profile, len(r.req.PromptIDs), r.res)
-	r.done <- schedOutcome{res: r.res, err: err}
+	r.done <- schedOutcome{idx: r.idx, res: r.res, err: err}
 }
 
 func (s *BatchScheduler) appendRaggedReq(r *schedReq, ragged *[]BatchItem) (int, bool) {

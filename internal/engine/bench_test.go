@@ -148,7 +148,18 @@ func runModelBench(t *testing.T, size string, b8MaxToks int) {
 		b8Uniform[i] = benchEntry{ID: longCase.ID, TokenIDs: longCase.TokenIDs}
 	}
 	b8Wall, b8AggTPS, b8AvgTTFT, b8MaxTTFT := runBenchB8(t, eng, b8Entries, b8MaxToks)
-	_, b8UniTPS, _, _ := runBenchB8(t, eng, b8Uniform, min(64, b8MaxToks))
+	if gp := eng.GPUProfiler(); gp != nil {
+		gp.Reset()
+	}
+	uniToks := min(64, b8MaxToks)
+	if eng.GPUProfiler() != nil {
+		uniToks = min(16, uniToks)
+	}
+	b8UniWall, b8UniTPS, _, _ := runBenchB8(t, eng, b8Uniform, uniToks)
+	if gp := eng.GPUProfiler(); gp != nil {
+		gp.SetWallMS(b8UniWall)
+		t.Logf("\n%s", gp.FormatSummary(size+" B=8 uniform", 16))
+	}
 
 	if size == "0.8b" {
 		t.Logf("[BENCH_RESULT] load_ms=%.2f prefill_tps=%.2f prefill_512_tps=%.2f prefill_2048_tps=%.2f decode_tps_b1=%.2f ttft_ms=%.2f b8_wall_ms=%.2f b8_agg_decode_tps=%.2f b8_uniform_decode_tps=%.2f b8_avg_ttft_ms=%.2f b8_max_ttft_ms=%.2f",

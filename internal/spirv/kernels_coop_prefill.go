@@ -40,7 +40,7 @@ const (
 	cmLocal   = 128
 )
 
-func newCoopMat64Ctx(hdrStride uint32) *coopMat64Ctx {
+func newCoopMat64Ctx(tileM, hdrStride, cSlots uint32) *coopMat64Ctx {
 	types := []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32}
 	offsets := []uint32{0, 8, 16, 24, 28, 32, 36}
 	kb := NewKernelBuilder(cmLocal, types, offsets, true)
@@ -58,10 +58,10 @@ func newCoopMat64Ctx(hdrStride uint32) *coopMat64Ctx {
 	tMatB := kb.M.TypeCoopMatrix(tF16, kb.CScopeSub, kb.C16, kb.C16, cUseB)
 	tMatC := kb.M.TypeCoopMatrix(kb.TF32, kb.CScopeSub, kb.C16, kb.C16, cUseC)
 
-	smemX, ptrSX := kb.DeclareWorkgroupU32(cmTileM * cmStrideU) // 9,216 B
+	smemX, ptrSX := kb.DeclareWorkgroupU32(tileM * cmStrideU)
 	smemW, ptrSW := kb.DeclareWorkgroupU32(cmTileN * cmStrideU) // 9,216 B
-	smemC, ptrSC := kb.DeclareWorkgroupF32(4 * 256)             // 4,096 B
-	smemHdr, ptrSH := kb.DeclareWorkgroupU32(64 * hdrStride)    // 1,024 B or 1,280 B
+	smemC, ptrSC := kb.DeclareWorkgroupF32(cSlots * 256)
+	smemHdr, ptrSH := kb.DeclareWorkgroupU32(64 * hdrStride) // 1,024 B or 1,280 B
 
 	return &coopMat64Ctx{
 		kb: kb, tF16: tF16, tMatA: tMatA, tMatB: tMatB, tMatC: tMatC,
@@ -338,7 +338,7 @@ func buildCoopMatMul64Packed(isQ6K bool) []uint32 {
 	if isQ6K {
 		hdrStride = 5
 	}
-	c := newCoopMat64Ctx(hdrStride)
+	c := newCoopMat64Ctx(cmTileM, hdrStride, 4)
 	kb := c.kb
 	kb.BeginMain(cmLocal)
 

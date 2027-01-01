@@ -17,7 +17,7 @@ type BatchItem struct {
 }
 
 func (e *Engine) recordCoopMMVQ(cb *vk.CommandBuffer, w gpuTensor, xBDA, yBDA uint64, batch uint32) error {
-	gx := (w.rows + 31) / 32
+	gx := (w.rows + 63) / 64
 	pc := spirv.CoopMatMulPC{AddrW: w.bda, AddrX: xBDA, AddrY: yBDA, Rows: w.rows, Cols: w.cols, BatchT: batch}
 	switch w.typ {
 	case gguf.TypeQ4_K:
@@ -32,14 +32,14 @@ func (e *Engine) recordCoopMMVQ(cb *vk.CommandBuffer, w gpuTensor, xBDA, yBDA ui
 }
 
 func (e *Engine) useCoopMMVQ(batch uint32) bool {
-	return batch >= 8 && batch <= 16 && e.Config.EmbeddingLength >= 4096 && e.pipes.coopMMVQQ4K != nil && e.pipes.coopMMVQQ6K != nil
+	return batch >= 4 && batch <= 16 && e.Config.EmbeddingLength >= 2560 && e.pipes.coopMMVQQ4K != nil && e.pipes.coopMMVQQ6K != nil
 }
 
 func (e *Engine) recordMatVecBatch(cb *vk.CommandBuffer, w gpuTensor, xBDA, yBDA uint64, batch uint32) error {
 	if e.useCoopMMVQ(batch) {
 		return e.recordCoopMMVQ(cb, w, xBDA, yBDA, batch)
 	}
-	gx := (w.rows + 3) / 4
+	gx := (w.rows + 7) / 8
 	switch w.typ {
 	case gguf.TypeQ4_K:
 		pc := spirv.MatVecQ4KBatchPC{AddrW: w.bda, AddrX: xBDA, AddrY: yBDA, Rows: w.rows, Cols: w.cols, Batch: batch}
