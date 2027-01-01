@@ -1,0 +1,191 @@
+package engine
+
+import (
+	"fmt"
+	"unsafe"
+
+	"github.com/sasasin/sokuyaku/internal/gguf"
+	"github.com/sasasin/sokuyaku/internal/spirv"
+	"github.com/sasasin/sokuyaku/internal/vk"
+)
+
+func (e *Engine) recordMatVec(cb *vk.CommandBuffer, w gpuTensor, xBDA, yBDA uint64) error {
+	gx := (w.rows + 3) / 4
+	switch w.typ {
+	case gguf.TypeQ4_K:
+		pc := spirv.MatVecQ4KPC{AddrW: w.bda, AddrX: xBDA, AddrY: yBDA, Rows: w.rows, Cols: w.cols}
+		e.ctx.CmdBindDispatch(cb, e.pipes.matvecQ4K, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), [3]uint32{gx, 1, 1})
+		return nil
+	case gguf.TypeQ6_K:
+		pc := spirv.MatVecQ6KPC{AddrW: w.bda, AddrX: xBDA, AddrY: yBDA, Rows: w.rows, Cols: w.cols}
+		e.ctx.CmdBindDispatch(cb, e.pipes.matvecQ6K, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), [3]uint32{gx, 1, 1})
+		return nil
+	default:
+		return fmt.Errorf("unsupported GPU matvec tensor type %s", w.typ)
+	}
+}
+
+func (e *Engine) recordLayer(cb *vk.CommandBuffer, lw *gpuLayer, pos uint32) error {
+	cfg := e.Config
+	eps := float32(cfg.RMSNormEps)
+	d := uint32(cfg.EmbeddingLength)
+	dFF := uint32(cfg.FFNLength)
+	nHead := uint32(cfg.HeadCount)
+	nKV := uint32(cfg.HeadCountKV)
+	sc := attnScaleF32(cfg.KeyLength)
+
+	normPC := spirv.RMSNormPC{AddrX: e.scratch.h, AddrW: lw.attnNorm, AddrOut: e.scratch.normed, N: d, Eps: eps}
+	e.ctx.CmdBindDispatch(cb, e.pipes.rmsnorm, unsafe.Pointer(&normPC), uint32(unsafe.Sizeof(normPC)), [3]uint32{1, 1, 1})
+	e.ctx.CmdBarrierCompute(cb)
+
+	if err := e.recordMatVec(cb, lw.wqkv, e.scratch.normed, e.scratch.qkv); err != nil {
+		return err
+	}
+	e.ctx.CmdBarrierCompute(cb)
+
+	cosAddr, sinAddr := e.rope.swaCos, e.rope.swaSin
+	if lw.isFull {
+		cosAddr, sinAddr = e.rope.fullCos, e.rope.fullSin
+	}
+	kvSlot := pos % lw.kvCap
+	qkPC := spirv.QKNormRoPEKVPC{
+		AddrQKV: e.scratch.qkv, AddrQNorm: lw.qNorm, AddrKNorm: lw.kNorm,
+		AddrCos: cosAddr, AddrSin: sinAddr, AddrKCache: lw.kCache, AddrVCache: lw.vCache,
+		NHead: nHead, NHeadKV: nKV, Pos: pos, KVSlot: kvSlot, Eps: eps,
+	}
+	e.ctx.CmdBindDispatch(cb, e.pipes.qkNormRoPEKV, unsafe.Pointer(&qkPC), uint32(unsafe.Sizeof(qkPC)), [3]uint32{nHead + nKV, 1, 1})
+	e.ctx.CmdBarrierCompute(cb)
+
+	var tStart uint32
+	if !lw.isFull && pos+1 > lw.kvWindow {
+		tStart = pos + 1 - lw.kvWindow
+	}
+	attnPC := spirv.AttentionGQAPC{
+		AddrQKV: e.scratch.qkv, AddrKCache: lw.kCache, AddrVCache: lw.vCache, AddrOut: e.scratch.attnOut,
+		NHead: nHead, NHeadKV: nKV, Pos: pos, KVCap: lw.kvCap, TStart: tStart, AttnScale: sc,
+	}
+	e.ctx.CmdBindDispatch(cb, e.pipes.attentionGQA, unsafe.Pointer(&attnPC), uint32(unsafe.Sizeof(attnPC)), [3]uint32{nHead, 1, 1})
+	e.ctx.CmdBarrierCompute(cb)
+
+	if err := e.recordMatVec(cb, lw.wo, e.scratch.attnOut, e.scratch.projOut); err != nil {
+		return err
+	}
+	e.ctx.CmdBarrierCompute(cb)
+
+	postPC := spirv.PostNormAddPC{AddrRes: e.scratch.h, AddrX: e.scratch.projOut, AddrW: lw.attnPost, N: d, Eps: eps}
+	e.ctx.CmdBindDispatch(cb, e.pipes.postNormAdd, unsafe.Pointer(&postPC), uint32(unsafe.Sizeof(postPC)), [3]uint32{1, 1, 1})
+	e.ctx.CmdBarrierCompute(cb)
+
+	normPC = spirv.RMSNormPC{AddrX: e.scratch.h, AddrW: lw.ffnNorm, AddrOut: e.scratch.normed, N: d, Eps: eps}
+	e.ctx.CmdBindDispatch(cb, e.pipes.rmsnorm, unsafe.Pointer(&normPC), uint32(unsafe.Sizeof(normPC)), [3]uint32{1, 1, 1})
+	e.ctx.CmdBarrierCompute(cb)
+
+	if err := e.recordMatVec(cb, lw.ffnUp, e.scratch.normed, e.scratch.ffnGU); err != nil {
+		return err
+	}
+	e.ctx.CmdBarrierCompute(cb)
+
+	swiPC := spirv.SwiGLUPC{AddrGU: e.scratch.ffnGU, AddrOut: e.scratch.ffnAct, N: dFF}
+	e.ctx.CmdBindDispatch(cb, e.pipes.swiglu, unsafe.Pointer(&swiPC), uint32(unsafe.Sizeof(swiPC)), [3]uint32{(dFF + 255) / 256, 1, 1})
+	e.ctx.CmdBarrierCompute(cb)
+
+	if err := e.recordMatVec(cb, lw.ffnDown, e.scratch.ffnAct, e.scratch.projOut); err != nil {
+		return err
+	}
+	e.ctx.CmdBarrierCompute(cb)
+
+	postPC = spirv.PostNormAddPC{AddrRes: e.scratch.h, AddrX: e.scratch.projOut, AddrW: lw.ffnPost, N: d, Eps: eps}
+	e.ctx.CmdBindDispatch(cb, e.pipes.postNormAdd, unsafe.Pointer(&postPC), uint32(unsafe.Sizeof(postPC)), [3]uint32{1, 1, 1})
+	e.ctx.CmdBarrierCompute(cb)
+	return nil
+}
+
+// ForwardStep executes one token forward pass at pos in a single Vulkan command buffer.
+// When wantLogits is true, full logits are copied to the host staging buffer (accessible via LastLogits).
+func (e *Engine) ForwardStep(tok int32, pos int, wantLogits bool) (int32, error) {
+	if pos < 0 || pos >= e.MaxCtx {
+		return 0, fmt.Errorf("position %d out of range [0, %d)", pos, e.MaxCtx)
+	}
+	if tok < 0 || int(tok) >= e.Config.VocabSize {
+		return 0, fmt.Errorf("token %d out of vocab [0, %d)", tok, e.Config.VocabSize)
+	}
+
+	cb := e.cb
+	if err := e.ctx.BeginCmd(cb, vk.CmdUsageOneTime); err != nil {
+		return 0, err
+	}
+	if e.gpuProf != nil {
+		e.gpuProf.BeginCB(cb, "decode_step")
+	}
+
+	d := uint32(e.Config.EmbeddingLength)
+	eps := float32(e.Config.RMSNormEps)
+	vocab := uint32(e.Config.VocabSize)
+
+	embPC := spirv.EmbedQ4KPC{AddrW: e.tokEmbd.bda, AddrOut: e.scratch.h, Row: uint32(tok), Cols: d}
+	e.ctx.CmdBindDispatch(cb, e.pipes.embedQ4K, unsafe.Pointer(&embPC), uint32(unsafe.Sizeof(embPC)), [3]uint32{d / 256, 1, 1})
+	e.ctx.CmdBarrierCompute(cb)
+
+	for i := range e.layers {
+		if err := e.recordLayer(cb, &e.layers[i], uint32(pos)); err != nil {
+			return 0, err
+		}
+	}
+
+	normPC := spirv.RMSNormPC{AddrX: e.scratch.h, AddrW: e.outNorm, AddrOut: e.scratch.normed, N: d, Eps: eps}
+	e.ctx.CmdBindDispatch(cb, e.pipes.rmsnorm, unsafe.Pointer(&normPC), uint32(unsafe.Sizeof(normPC)), [3]uint32{1, 1, 1})
+	e.ctx.CmdBarrierCompute(cb)
+
+	if err := e.recordMatVec(cb, e.output, e.scratch.normed, e.scratch.logits); err != nil {
+		return 0, err
+	}
+	e.ctx.CmdBarrierCompute(cb)
+
+	a1PC := spirv.ArgmaxStage1PC{AddrLogits: e.scratch.logits, AddrVals: e.scratch.stage1Val, AddrIdxs: e.scratch.stage1Idx, N: vocab}
+	e.ctx.CmdBindDispatch(cb, e.pipes.argmaxStage1, unsafe.Pointer(&a1PC), uint32(unsafe.Sizeof(a1PC)), [3]uint32{256, 1, 1})
+	e.ctx.CmdBarrierCompute(cb)
+
+	a2PC := spirv.ArgmaxStage2PC{AddrVals: e.scratch.stage1Val, AddrIdxs: e.scratch.stage1Idx, AddrOut: e.scratch.argmaxOut, Count: 256}
+	e.ctx.CmdBindDispatch(cb, e.pipes.argmaxStage2, unsafe.Pointer(&a2PC), uint32(unsafe.Sizeof(a2PC)), [3]uint32{1, 1, 1})
+	e.ctx.CmdBarrierAll(cb)
+
+	outOff := e.scratch.argmaxOut - e.scratch.buf.BDA
+	e.ctx.CmdCopyBuffer(cb, e.scratch.buf, outOff, e.scratch.hostOut, 0, 4)
+	if wantLogits {
+		logOff := e.scratch.logits - e.scratch.buf.BDA
+		e.ctx.CmdCopyBuffer(cb, e.scratch.buf, logOff, e.scratch.hostLogit, 0, uint64(vocab)*4)
+	}
+	if e.gpuProf != nil {
+		e.gpuProf.EndCB(cb)
+	}
+	if err := e.ctx.EndCmd(cb); err != nil {
+		return 0, err
+	}
+	if err := e.ctx.SubmitAndWait(0, cb); err != nil {
+		return 0, err
+	}
+	if e.gpuProf != nil {
+		if err := e.gpuProf.Flush(); err != nil {
+			return 0, err
+		}
+	}
+	return int32(*e.scratch.hostTok), nil
+}
+
+// LastLogits returns the host-mapped logits slice populated by ForwardStep(..., true).
+func (e *Engine) LastLogits() []float32 {
+	return e.scratch.logitsPtr
+}
+
+// CopyF32OnGPU copies n float32 elements between two BDA device addresses using BuildCopyF32.
+func (e *Engine) CopyF32OnGPU(srcBDA, dstBDA uint64, n uint32) error {
+	if err := e.ctx.BeginCmd(e.cb, vk.CmdUsageOneTime); err != nil {
+		return err
+	}
+	e.pipes.DispatchCopyF32(e.cb, srcBDA, dstBDA, n)
+	e.ctx.CmdBarrierAll(e.cb)
+	if err := e.ctx.EndCmd(e.cb); err != nil {
+		return err
+	}
+	return e.ctx.SubmitAndWait(0, e.cb)
+}

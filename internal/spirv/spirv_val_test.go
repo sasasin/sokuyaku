@@ -17,6 +17,16 @@ type prodKernelCase struct {
 func allProdKernelCases() []prodKernelCase {
 	return []prodKernelCase{
 		{"copy_f32", BuildCopyF32, CopyF32PC{}},
+		{"embed_q4k", BuildEmbedLookupQ4K, EmbedQ4KPC{}},
+		{"rmsnorm", BuildRMSNorm, RMSNormPC{}},
+		{"post_norm_add", BuildPostNormAdd, PostNormAddPC{}},
+		{"matvec_q4k", BuildMatVecQ4K, MatVecQ4KPC{}},
+		{"matvec_q6k", BuildMatVecQ6K, MatVecQ6KPC{}},
+		{"qk_norm_rope_kv", BuildQKNormRoPEKV, QKNormRoPEKVPC{}},
+		{"attention_gqa", BuildAttentionGQA, AttentionGQAPC{}},
+		{"swiglu", BuildSwiGLU, SwiGLUPC{}},
+		{"argmax_stage1", BuildArgmaxStage1, ArgmaxStage1PC{}},
+		{"argmax_stage2", BuildArgmaxStage2, ArgmaxStage2PC{}},
 	}
 }
 

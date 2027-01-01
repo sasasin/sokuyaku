@@ -8,27 +8,133 @@ import (
 	"github.com/sasasin/sokuyaku/internal/vk"
 )
 
-// Pipelines holds all compiled Vulkan compute pipelines for inference.
+// Pipelines holds all compiled Vulkan compute pipelines for PLaMo-3 inference.
 type Pipelines struct {
-	ctx     *vk.Context
-	copyF32 *vk.ComputePipeline
-	named   []*vk.ComputePipeline
+	ctx          *vk.Context
+	copyF32      *vk.ComputePipeline
+	embedQ4K     *vk.ComputePipeline
+	rmsnorm      *vk.ComputePipeline
+	postNormAdd  *vk.ComputePipeline
+	matvecQ4K    *vk.ComputePipeline
+	matvecQ6K    *vk.ComputePipeline
+	qkNormRoPEKV *vk.ComputePipeline
+	attentionGQA *vk.ComputePipeline
+	swiglu       *vk.ComputePipeline
+	argmaxStage1 *vk.ComputePipeline
+	argmaxStage2 *vk.ComputePipeline
+	named        []*vk.ComputePipeline
 }
 
 // NewPipelines compiles all production compute pipelines on ctx.
 func NewPipelines(ctx *vk.Context) (*Pipelines, error) {
 	p := &Pipelines{ctx: ctx}
-	var err error
-	var copyPC spirv.CopyF32PC
-	p.copyF32, err = ctx.CreateComputePipeline(spirv.BuildCopyF32(), uint32(unsafe.Sizeof(copyPC)), 32)
-	if err != nil {
+	if err := initPipelinesCore(ctx, p); err != nil {
 		p.Close()
-		return nil, fmt.Errorf("create pipeline copy_f32: %w", err)
+		return nil, err
+	}
+	if err := initPipelinesAttnFFN(ctx, p); err != nil {
+		p.Close()
+		return nil, err
+	}
+	return p, nil
+}
+
+func initPipelinesCore(ctx *vk.Context, p *Pipelines) error {
+	var copyPC spirv.CopyF32PC
+	var embPC spirv.EmbedQ4KPC
+	var normPC spirv.RMSNormPC
+	var postPC spirv.PostNormAddPC
+	var q4PC spirv.MatVecQ4KPC
+	var q6PC spirv.MatVecQ6KPC
+
+	var err error
+	if p.copyF32, err = ctx.CreateComputePipeline(spirv.BuildCopyF32(), uint32(unsafe.Sizeof(copyPC)), 32); err != nil {
+		return fmt.Errorf("create copy_f32: %w", err)
 	}
 	p.copyF32.Name = "copy_f32"
 	ctx.SetPipelineName(p.copyF32, "copy_f32")
 	p.named = append(p.named, p.copyF32)
-	return p, nil
+
+	if p.embedQ4K, err = ctx.CreateComputePipeline(spirv.BuildEmbedLookupQ4K(), uint32(unsafe.Sizeof(embPC)), 32); err != nil {
+		return fmt.Errorf("create embed_q4k: %w", err)
+	}
+	p.embedQ4K.Name = "embed_q4k"
+	ctx.SetPipelineName(p.embedQ4K, "embed_q4k")
+	p.named = append(p.named, p.embedQ4K)
+
+	if p.rmsnorm, err = ctx.CreateComputePipeline(spirv.BuildRMSNorm(), uint32(unsafe.Sizeof(normPC)), 32); err != nil {
+		return fmt.Errorf("create rmsnorm: %w", err)
+	}
+	p.rmsnorm.Name = "rmsnorm"
+	ctx.SetPipelineName(p.rmsnorm, "rmsnorm")
+	p.named = append(p.named, p.rmsnorm)
+
+	if p.postNormAdd, err = ctx.CreateComputePipeline(spirv.BuildPostNormAdd(), uint32(unsafe.Sizeof(postPC)), 32); err != nil {
+		return fmt.Errorf("create post_norm_add: %w", err)
+	}
+	p.postNormAdd.Name = "post_norm_add"
+	ctx.SetPipelineName(p.postNormAdd, "post_norm_add")
+	p.named = append(p.named, p.postNormAdd)
+
+	if p.matvecQ4K, err = ctx.CreateComputePipeline(spirv.BuildMatVecQ4K(), uint32(unsafe.Sizeof(q4PC)), 32); err != nil {
+		return fmt.Errorf("create matvec_q4k: %w", err)
+	}
+	p.matvecQ4K.Name = "matvec_q4k"
+	ctx.SetPipelineName(p.matvecQ4K, "matvec_q4k")
+	p.named = append(p.named, p.matvecQ4K)
+
+	if p.matvecQ6K, err = ctx.CreateComputePipeline(spirv.BuildMatVecQ6K(), uint32(unsafe.Sizeof(q6PC)), 32); err != nil {
+		return fmt.Errorf("create matvec_q6k: %w", err)
+	}
+	p.matvecQ6K.Name = "matvec_q6k"
+	ctx.SetPipelineName(p.matvecQ6K, "matvec_q6k")
+	p.named = append(p.named, p.matvecQ6K)
+	return nil
+}
+
+func initPipelinesAttnFFN(ctx *vk.Context, p *Pipelines) error {
+	var qkPC spirv.QKNormRoPEKVPC
+	var attnPC spirv.AttentionGQAPC
+	var swiPC spirv.SwiGLUPC
+	var a1PC spirv.ArgmaxStage1PC
+	var a2PC spirv.ArgmaxStage2PC
+
+	var err error
+	if p.qkNormRoPEKV, err = ctx.CreateComputePipeline(spirv.BuildQKNormRoPEKV(), uint32(unsafe.Sizeof(qkPC)), 32); err != nil {
+		return fmt.Errorf("create qk_norm_rope_kv: %w", err)
+	}
+	p.qkNormRoPEKV.Name = "qk_norm_rope_kv"
+	ctx.SetPipelineName(p.qkNormRoPEKV, "qk_norm_rope_kv")
+	p.named = append(p.named, p.qkNormRoPEKV)
+
+	if p.attentionGQA, err = ctx.CreateComputePipeline(spirv.BuildAttentionGQA(), uint32(unsafe.Sizeof(attnPC)), 32); err != nil {
+		return fmt.Errorf("create attention_gqa: %w", err)
+	}
+	p.attentionGQA.Name = "attention_gqa"
+	ctx.SetPipelineName(p.attentionGQA, "attention_gqa")
+	p.named = append(p.named, p.attentionGQA)
+
+	if p.swiglu, err = ctx.CreateComputePipeline(spirv.BuildSwiGLU(), uint32(unsafe.Sizeof(swiPC)), 32); err != nil {
+		return fmt.Errorf("create swiglu: %w", err)
+	}
+	p.swiglu.Name = "swiglu"
+	ctx.SetPipelineName(p.swiglu, "swiglu")
+	p.named = append(p.named, p.swiglu)
+
+	if p.argmaxStage1, err = ctx.CreateComputePipeline(spirv.BuildArgmaxStage1(), uint32(unsafe.Sizeof(a1PC)), 32); err != nil {
+		return fmt.Errorf("create argmax_stage1: %w", err)
+	}
+	p.argmaxStage1.Name = "argmax_stage1"
+	ctx.SetPipelineName(p.argmaxStage1, "argmax_stage1")
+	p.named = append(p.named, p.argmaxStage1)
+
+	if p.argmaxStage2, err = ctx.CreateComputePipeline(spirv.BuildArgmaxStage2(), uint32(unsafe.Sizeof(a2PC)), 32); err != nil {
+		return fmt.Errorf("create argmax_stage2: %w", err)
+	}
+	p.argmaxStage2.Name = "argmax_stage2"
+	ctx.SetPipelineName(p.argmaxStage2, "argmax_stage2")
+	p.named = append(p.named, p.argmaxStage2)
+	return nil
 }
 
 // Close destroys all compiled compute pipelines.
@@ -41,15 +147,21 @@ func (p *Pipelines) Close() {
 	}
 	p.named = nil
 	p.copyF32 = nil
+	p.embedQ4K = nil
+	p.rmsnorm = nil
+	p.postNormAdd = nil
+	p.matvecQ4K = nil
+	p.matvecQ6K = nil
+	p.qkNormRoPEKV = nil
+	p.attentionGQA = nil
+	p.swiglu = nil
+	p.argmaxStage1 = nil
+	p.argmaxStage2 = nil
 }
 
 // DispatchCopyF32 records an FP32 copy dispatch via Buffer Device Address.
 func (p *Pipelines) DispatchCopyF32(cb *vk.CommandBuffer, srcAddr, dstAddr uint64, n uint32) {
-	pc := spirv.CopyF32PC{
-		AddrSrc: srcAddr,
-		AddrDst: dstAddr,
-		N:       n,
-	}
+	pc := spirv.CopyF32PC{AddrSrc: srcAddr, AddrDst: dstAddr, N: n}
 	gx := (n + 255) / 256
 	if gx == 0 {
 		return
