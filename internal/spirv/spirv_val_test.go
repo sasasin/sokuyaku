@@ -45,6 +45,7 @@ func allProdKernelCases() []prodKernelCase {
 		{"coop_matmul_q6k_128x128", BuildCoopMatMulQ6K128x128, CoopMatMulPC{}},
 		{"coop_mmvq_q4k", BuildCoopMMVQQ4K, CoopMatMulPC{}},
 		{"coop_mmvq_q6k", BuildCoopMMVQQ6K, CoopMatMulPC{}},
+		{"coop_mmvq_gate_up_swiglu_q4k", BuildCoopMMVQGateUpSwiGLUQ4K, CoopMatMulPC{}},
 		{"flash_attn_prefill", BuildFlashAttnPrefill, FlashAttnPrefillPC{}},
 		{"repack_q4k_soa", BuildRepackQ4KSoA, RepackSoAPC{}},
 		{"repack_q6k_soa", BuildRepackQ6KSoA, RepackSoAPC{}},

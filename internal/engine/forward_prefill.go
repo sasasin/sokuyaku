@@ -105,14 +105,20 @@ func (e *Engine) recordLayerPrefill(cb *vk.CommandBuffer, lw *gpuLayer, nextNorm
 	e.ctx.CmdBindDispatch(cb, e.pipes.postNormAddRMSNormBatch, unsafe.Pointer(&postPC), uint32(unsafe.Sizeof(postPC)), [3]uint32{1, batchT, 1})
 	e.ctx.CmdBarrierCompute(cb)
 
-	if err := e.recordCoopMatMul(cb, lw.ffnUp, e.scratch.normed, e.scratch.ffnGU, batchT); err != nil {
-		return err
-	}
-	e.ctx.CmdBarrierCompute(cb)
+	if batchT <= 16 && lw.ffnUp.typ == gguf.TypeQ4_K && e.pipes.coopMMVQGateUpSwiGLUQ4K != nil {
+		pc := spirv.CoopMatMulPC{AddrW: lw.ffnUp.bda, AddrX: e.scratch.normed, AddrY: e.scratch.ffnAct, Rows: dFF, Cols: lw.ffnUp.cols, BatchT: batchT}
+		e.ctx.CmdBindDispatch(cb, e.pipes.coopMMVQGateUpSwiGLUQ4K, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), [3]uint32{(dFF + 63) / 64, 1, 1})
+		e.ctx.CmdBarrierCompute(cb)
+	} else {
+		if err := e.recordCoopMatMul(cb, lw.ffnUp, e.scratch.normed, e.scratch.ffnGU, batchT); err != nil {
+			return err
+		}
+		e.ctx.CmdBarrierCompute(cb)
 
-	swiPC := spirv.SwiGLUPC{AddrGU: e.scratch.ffnGU, AddrOut: e.scratch.ffnAct, N: dFF}
-	e.ctx.CmdBindDispatch(cb, e.pipes.swigluBatch, unsafe.Pointer(&swiPC), uint32(unsafe.Sizeof(swiPC)), [3]uint32{(dFF + 255) / 256, batchT, 1})
-	e.ctx.CmdBarrierCompute(cb)
+		swiPC := spirv.SwiGLUPC{AddrGU: e.scratch.ffnGU, AddrOut: e.scratch.ffnAct, N: dFF}
+		e.ctx.CmdBindDispatch(cb, e.pipes.swigluBatch, unsafe.Pointer(&swiPC), uint32(unsafe.Sizeof(swiPC)), [3]uint32{(dFF + 255) / 256, batchT, 1})
+		e.ctx.CmdBarrierCompute(cb)
+	}
 
 	if err := e.recordCoopMatMul(cb, lw.ffnDown, e.scratch.ffnAct, e.scratch.projOut, batchT); err != nil {
 		return err

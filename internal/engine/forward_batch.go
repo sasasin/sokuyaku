@@ -119,14 +119,19 @@ func (e *Engine) recordLayerBatch(cb *vk.CommandBuffer, lw *gpuLayer, nextNorm u
 	e.ctx.CmdBindDispatch(cb, e.pipes.postNormAddRMSNormBatch, unsafe.Pointer(&postPC), uint32(unsafe.Sizeof(postPC)), [3]uint32{1, batch, 1})
 	e.ctx.CmdBarrierCompute(cb)
 
-	if !useCoop && lw.ffnUp.typ == gguf.TypeQ4_K {
+	switch {
+	case useCoop && lw.ffnUp.typ == gguf.TypeQ4_K && e.pipes.coopMMVQGateUpSwiGLUQ4K != nil:
+		pc := spirv.CoopMatMulPC{AddrW: lw.ffnUp.bda, AddrX: e.scratch.normed, AddrY: e.scratch.ffnAct, Rows: dFF, Cols: lw.ffnUp.cols, BatchT: batch}
+		e.ctx.CmdBindDispatch(cb, e.pipes.coopMMVQGateUpSwiGLUQ4K, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), [3]uint32{(dFF + 63) / 64, 1, 1})
+		e.ctx.CmdBarrierCompute(cb)
+	case !useCoop && lw.ffnUp.typ == gguf.TypeQ4_K:
 		guPC := spirv.GateUpSwiGLUQ4KBatchPC{
 			AddrW: lw.ffnUp.bda, AddrX: e.scratch.normed, AddrOut: e.scratch.ffnAct,
 			DFF: dFF, Cols: lw.ffnUp.cols, Batch: batch,
 		}
 		e.ctx.CmdBindDispatch(cb, e.pipes.gateUpSwiGLUQ4KBatch, unsafe.Pointer(&guPC), uint32(unsafe.Sizeof(guPC)), [3]uint32{(dFF + 7) / 8, 1, 1})
 		e.ctx.CmdBarrierCompute(cb)
-	} else {
+	default:
 		if err := e.recordMatVecBatch(cb, lw.ffnUp, e.scratch.normed, e.scratch.ffnGU, batch, allowCoop); err != nil {
 			return err
 		}
@@ -172,7 +177,13 @@ func (e *Engine) validateBatchItems(items []BatchItem) error {
 
 func (e *Engine) recordBatchHead(cb *vk.CommandBuffer, batch uint32, wantLogits, allowCoop bool) error {
 	vocab := uint32(e.Config.VocabSize)
-	if err := e.recordMatVecBatch(cb, e.output, e.scratch.normed, e.scratch.logits, batch, allowCoop); err != nil {
+	var err error
+	if allowCoop && batch >= 4 && batch <= 16 && e.pipes.coopMMVQQ6K != nil && e.pipes.coopMMVQQ4K != nil {
+		err = e.recordCoopMMVQ(cb, e.output, e.scratch.normed, e.scratch.logits, batch)
+	} else {
+		err = e.recordMatVecBatch(cb, e.output, e.scratch.normed, e.scratch.logits, batch, allowCoop)
+	}
+	if err != nil {
 		return err
 	}
 	e.ctx.CmdBarrierCompute(cb)
