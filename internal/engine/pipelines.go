@@ -20,6 +20,7 @@ type Pipelines struct {
 	qkNormRoPEKV            *vk.ComputePipeline
 	attentionGQA            *vk.ComputePipeline
 	swiglu                  *vk.ComputePipeline
+	gateUpSwiGLUQ4K         *vk.ComputePipeline
 	argmaxStage1            *vk.ComputePipeline
 	argmaxStage2            *vk.ComputePipeline
 	embedQ4KBatch           *vk.ComputePipeline
@@ -120,6 +121,7 @@ func initPipelinesAttnFFN(ctx *vk.Context, p *Pipelines) error {
 	var qkPC spirv.QKNormRoPEKVPC
 	var attnPC spirv.AttentionGQAPC
 	var swiPC spirv.SwiGLUPC
+	var guSwiPC spirv.GateUpSwiGLUQ4KPC
 	var a1PC spirv.ArgmaxStage1PC
 	var a2PC spirv.ArgmaxStage2PC
 
@@ -144,6 +146,13 @@ func initPipelinesAttnFFN(ctx *vk.Context, p *Pipelines) error {
 	p.swiglu.Name = "swiglu"
 	ctx.SetPipelineName(p.swiglu, "swiglu")
 	p.named = append(p.named, p.swiglu)
+
+	if p.gateUpSwiGLUQ4K, err = ctx.CreateComputePipeline(spirv.BuildGateUpSwiGLUQ4K(), uint32(unsafe.Sizeof(guSwiPC)), 32); err != nil {
+		return fmt.Errorf("create gate_up_swiglu_q4k: %w", err)
+	}
+	p.gateUpSwiGLUQ4K.Name = "gate_up_swiglu_q4k"
+	ctx.SetPipelineName(p.gateUpSwiGLUQ4K, "gate_up_swiglu_q4k")
+	p.named = append(p.named, p.gateUpSwiGLUQ4K)
 
 	if p.argmaxStage1, err = ctx.CreateComputePipeline(spirv.BuildArgmaxStage1(), uint32(unsafe.Sizeof(a1PC)), 32); err != nil {
 		return fmt.Errorf("create argmax_stage1: %w", err)
@@ -291,6 +300,7 @@ func (p *Pipelines) Close() {
 	p.qkNormRoPEKV = nil
 	p.attentionGQA = nil
 	p.swiglu = nil
+	p.gateUpSwiGLUQ4K = nil
 	p.argmaxStage1 = nil
 	p.argmaxStage2 = nil
 	p.embedQ4KBatch = nil

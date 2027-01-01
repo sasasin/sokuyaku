@@ -10,7 +10,7 @@ import (
 )
 
 func (e *Engine) recordMatVec(cb *vk.CommandBuffer, w gpuTensor, xBDA, yBDA uint64) error {
-	gx := (w.rows + 3) / 4
+	gx := (w.rows + 7) / 8
 	switch w.typ {
 	case gguf.TypeQ4_K:
 		pc := spirv.MatVecQ4KPC{AddrW: w.bda, AddrX: xBDA, AddrY: yBDA, Rows: w.rows, Cols: w.cols}
@@ -76,14 +76,19 @@ func (e *Engine) recordLayer(cb *vk.CommandBuffer, lw *gpuLayer, nextNorm uint64
 	e.ctx.CmdBindDispatch(cb, e.pipes.postNormAddRMSNorm, unsafe.Pointer(&postPC), uint32(unsafe.Sizeof(postPC)), [3]uint32{1, 1, 1})
 	e.ctx.CmdBarrierCompute(cb)
 
-	if err := e.recordMatVec(cb, lw.ffnUp, e.scratch.normed, e.scratch.ffnGU); err != nil {
-		return err
+	if lw.ffnUp.typ == gguf.TypeQ4_K {
+		guPC := spirv.GateUpSwiGLUQ4KPC{AddrW: lw.ffnUp.bda, AddrX: e.scratch.normed, AddrOut: e.scratch.ffnAct, DFF: dFF, Cols: lw.ffnUp.cols}
+		e.ctx.CmdBindDispatch(cb, e.pipes.gateUpSwiGLUQ4K, unsafe.Pointer(&guPC), uint32(unsafe.Sizeof(guPC)), [3]uint32{(dFF + 3) / 4, 1, 1})
+		e.ctx.CmdBarrierCompute(cb)
+	} else {
+		if err := e.recordMatVec(cb, lw.ffnUp, e.scratch.normed, e.scratch.ffnGU); err != nil {
+			return err
+		}
+		e.ctx.CmdBarrierCompute(cb)
+		swiPC := spirv.SwiGLUPC{AddrGU: e.scratch.ffnGU, AddrOut: e.scratch.ffnAct, N: dFF}
+		e.ctx.CmdBindDispatch(cb, e.pipes.swiglu, unsafe.Pointer(&swiPC), uint32(unsafe.Sizeof(swiPC)), [3]uint32{(dFF + 255) / 256, 1, 1})
+		e.ctx.CmdBarrierCompute(cb)
 	}
-	e.ctx.CmdBarrierCompute(cb)
-
-	swiPC := spirv.SwiGLUPC{AddrGU: e.scratch.ffnGU, AddrOut: e.scratch.ffnAct, N: dFF}
-	e.ctx.CmdBindDispatch(cb, e.pipes.swiglu, unsafe.Pointer(&swiPC), uint32(unsafe.Sizeof(swiPC)), [3]uint32{(dFF + 255) / 256, 1, 1})
-	e.ctx.CmdBarrierCompute(cb)
 
 	if err := e.recordMatVec(cb, lw.ffnDown, e.scratch.ffnAct, e.scratch.projOut); err != nil {
 		return err
