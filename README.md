@@ -92,7 +92,7 @@ sokuyaku --help
 ### 主なオプション
 
 - `--model`: 使用するモデルサイズ（`0.8b` 既定 / `2b` / `8b`）
-- `--draft-model`: Speculative Decoding 用のドラフトモデルサイズ（`0.8b` / `2b` / `8b` / `none`、既定: 無効。Greedy 一致保証、単一ストリーム動作）
+- `--draft-model`: Speculative Decoding 用のドラフトモデルサイズ（`0.8b` / `2b` / `8b` / `none`、既定: 無効。Greedy 一致保証、CLI・`serve` 連続バッチ対応）
 - `--model-dir`: GGUF モデル探索ディレクトリ
 - `--model-path`: GGUF モデルファイルを直接指定
 - `--gpu`: 使用する Vulkan GPU（デバイス番号または名称の部分一致）

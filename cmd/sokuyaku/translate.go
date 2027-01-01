@@ -110,6 +110,10 @@ type chunkGenerator interface {
 	Generate(ctx context.Context, req engine.GenerateRequest) (*engine.GenerateResult, error)
 }
 
+type batchGenerator interface {
+	GenerateAll(ctx context.Context, reqs []engine.GenerateRequest) ([]*engine.GenerateResult, error)
+}
+
 type genRunner struct {
 	eng       *engine.Engine
 	gen       chunkGenerator
@@ -169,7 +173,7 @@ func translateChunksSequential(ctx context.Context, r *genRunner, plan *docconv.
 	return plan.Assemble(translated, &sp.DocConv)
 }
 
-func translateChunksBatched(ctx context.Context, r *genRunner, sched *engine.BatchScheduler, plan *docconv.PreparedDocument, promptIDs [][]int32, sp *profile.SessionProfile) (string, error) {
+func translateChunksBatched(ctx context.Context, r *genRunner, sched batchGenerator, plan *docconv.PreparedDocument, promptIDs [][]int32, sp *profile.SessionProfile) (string, error) {
 	n := len(promptIDs)
 	order := make([]int, n)
 	for i := range n {
@@ -249,10 +253,10 @@ func translateChunksBatched(ctx context.Context, r *genRunner, sched *engine.Bat
 }
 
 func loadSpeculativeFromOpts(opts cliOpts, enablePrefixCache bool) (*engine.SpeculativeEngine, error) {
-	return loadSpeculativeWithCtx(opts, enablePrefixCache, opts.maxCtx, nil)
+	return loadSpeculativeWithCtx(opts, enablePrefixCache, opts.maxCtx, opts.maxBatch, nil)
 }
 
-func loadSpeculativeWithCtx(opts cliOpts, enablePrefixCache bool, maxCtx int, tok *tokenizer.Tokenizer) (*engine.SpeculativeEngine, error) {
+func loadSpeculativeWithCtx(opts cliOpts, enablePrefixCache bool, maxCtx, maxBatch int, tok *tokenizer.Tokenizer) (*engine.SpeculativeEngine, error) {
 	targetPath, err := modelpath.Resolve(modelpath.Options{
 		Size:      opts.model,
 		ModelPath: opts.modelPath,
@@ -268,13 +272,15 @@ func loadSpeculativeWithCtx(opts cliOpts, enablePrefixCache bool, maxCtx int, to
 	if err != nil {
 		return nil, err
 	}
+	if maxBatch <= 0 {
+		maxBatch = 1
+	}
 	return engine.LoadSpeculativeModel(
 		engine.Options{
 			ModelPath:         targetPath,
 			GPUSpec:           opts.gpu,
 			MaxContext:        maxCtx,
-			MaxBatch:          1,
-			MaxVerify:         engine.MaxVerifyLimit,
+			MaxBatch:          maxBatch,
 			EnablePrefixCache: enablePrefixCache,
 			Tokenizer:         tok,
 		},
@@ -282,6 +288,7 @@ func loadSpeculativeWithCtx(opts cliOpts, enablePrefixCache bool, maxCtx int, to
 			ModelPath:         draftPath,
 			GPUSpec:           opts.gpu,
 			MaxContext:        maxCtx,
+			MaxBatch:          maxBatch,
 			EnablePrefixCache: enablePrefixCache,
 			Tokenizer:         tok,
 		},
@@ -315,14 +322,21 @@ func translatePlanWithSpeculative(ctx context.Context, opts cliOpts, plan *docco
 	if err != nil {
 		return "", err
 	}
-	se, err := loadSpeculativeWithCtx(opts, true, effCtx, tok)
+	effectiveBatch := max(1, min(plan.ChunkCount(), opts.maxBatch))
+	se, err := loadSpeculativeWithCtx(opts, true, effCtx, effectiveBatch, tok)
 	if err != nil {
 		return "", fmt.Errorf("engine init failed: %w", err)
 	}
 	defer se.Close()
 	sp.Load = se.LoadProfile()
 	sp.Load.TokenizerBuildMS = tokMS
-	sp.Infer.MaxBatch = 1
+	sp.Infer.MaxBatch = effectiveBatch
+	if effectiveBatch > 1 {
+		sched := engine.NewSpeculativeBatchScheduler(se)
+		defer sched.Close()
+		runner := &genRunner{eng: se.Target(), gen: sched, maxTokens: opts.maxTokens}
+		return translateChunksBatched(ctx, runner, sched, plan, promptIDs, sp)
+	}
 	runner := &genRunner{eng: se.Target(), gen: se, maxTokens: opts.maxTokens}
 	return translateChunksSequential(ctx, runner, plan, promptIDs, sp)
 }
@@ -510,7 +524,7 @@ func runStreamPlainStdin(ctx context.Context, opts cliOpts, prompt string, out i
 
 	var runner *genRunner
 	if opts.draftModel != "" {
-		se, err := loadSpeculativeWithCtx(opts, false, effCtx, tok)
+		se, err := loadSpeculativeWithCtx(opts, false, effCtx, 1, tok)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "ERROR: engine init failed: %v\n", err)
 			return 1

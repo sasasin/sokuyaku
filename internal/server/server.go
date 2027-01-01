@@ -70,6 +70,30 @@ func (b *speculativeBackend) Generate(ctx context.Context, req engine.GenerateRe
 	return b.spec.Generate(ctx, req)
 }
 
+type speculativeBatchBackend struct {
+	sched *engine.SpeculativeBatchScheduler
+	ids   []string
+}
+
+// NewSpeculativeBatchBackend wraps a SpeculativeBatchScheduler as a concurrent server Backend.
+func NewSpeculativeBatchBackend(sched *engine.SpeculativeBatchScheduler, modelSize string) Backend {
+	ids := []string{"plamo-3-translate"}
+	if s := strings.TrimSpace(modelSize); s != "" {
+		ids = append(ids, "plamo-3-translate-"+s)
+	}
+	return &speculativeBatchBackend{sched: sched, ids: ids}
+}
+
+func (b *speculativeBatchBackend) ModelIDs() []string  { return b.ids }
+func (b *speculativeBatchBackend) MaxContext() int     { return b.sched.MaxContext() }
+func (b *speculativeBatchBackend) MaxConcurrency() int { return b.sched.MaxBatch() }
+func (b *speculativeBatchBackend) Tokenizer() *tokenizer.Tokenizer {
+	return b.sched.Speculative().Target().Tokenizer
+}
+func (b *speculativeBatchBackend) Generate(ctx context.Context, req engine.GenerateRequest) (*engine.GenerateResult, error) {
+	return b.sched.Generate(ctx, req)
+}
+
 // Server serves OpenAI-compatible raw /v1/completions and /v1/models for sakutto.
 type Server struct {
 	backend Backend

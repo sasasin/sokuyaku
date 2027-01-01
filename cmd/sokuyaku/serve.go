@@ -16,6 +16,29 @@ import (
 	"github.com/sasasin/sokuyaku/internal/server"
 )
 
+func buildSpeculativeServeBackend(opts cliOpts) (server.Backend, func(), error) {
+	fmt.Fprintf(os.Stderr, "loading target=%s draft=%s ...\n", opts.model, opts.draftModel)
+	se, err := loadSpeculativeFromOpts(opts, true)
+	if err != nil {
+		return nil, nil, fmt.Errorf("engine init failed: %w", err)
+	}
+	lp := se.LoadProfile()
+	loadMS := lp.ModelOpenMS + lp.TokenizerBuildMS + lp.PipelineBuildMS + lp.WeightUploadMS
+	if opts.maxBatch > 1 {
+		sched := engine.NewSpeculativeBatchScheduler(se)
+		fmt.Fprintf(os.Stderr, "ready on %s (gpu=%s, speculative=%s->%s, max_batch=%d, load=%.1f ms)\n",
+			opts.listen, se.Target().GPUName(), opts.draftModel, opts.model, sched.MaxBatch(), loadMS)
+		cleanup := func() {
+			sched.Close()
+			se.Close()
+		}
+		return server.NewSpeculativeBatchBackend(sched, opts.model), cleanup, nil
+	}
+	fmt.Fprintf(os.Stderr, "ready on %s (gpu=%s, speculative=%s->%s, load=%.1f ms)\n",
+		opts.listen, se.Target().GPUName(), opts.draftModel, opts.model, loadMS)
+	return server.NewSpeculativeBackend(se, opts.model), se.Close, nil
+}
+
 func runServe(opts cliOpts) int {
 	var pprofSrv *http.Server
 	if opts.pprofAddr != "" {
@@ -25,18 +48,14 @@ func runServe(opts cliOpts) int {
 
 	var backend server.Backend
 	if opts.draftModel != "" {
-		fmt.Fprintf(os.Stderr, "loading target=%s draft=%s ...\n", opts.model, opts.draftModel)
-		se, err := loadSpeculativeFromOpts(opts, true)
+		var cleanup func()
+		var err error
+		backend, cleanup, err = buildSpeculativeServeBackend(opts)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "ERROR: engine init failed: %v\n", err)
+			fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
 			return 1
 		}
-		defer se.Close()
-		lp := se.LoadProfile()
-		fmt.Fprintf(os.Stderr, "ready on %s (gpu=%s, speculative=%s->%s, load=%.1f ms)\n",
-			opts.listen, se.Target().GPUName(), opts.draftModel, opts.model,
-			lp.ModelOpenMS+lp.TokenizerBuildMS+lp.PipelineBuildMS+lp.WeightUploadMS)
-		backend = server.NewSpeculativeBackend(se, opts.model)
+		defer cleanup()
 	} else {
 		modelPath, err := modelpath.Resolve(modelpath.Options{
 			Size:      opts.model,
