@@ -218,7 +218,11 @@ func (e *Engine) ForwardStepEx(tok int32, pos int, wantLogits bool, needArgmax b
 
 // LastLogits returns the host-mapped logits slice populated by ForwardStep(..., true).
 func (e *Engine) LastLogits() []float32 {
-	return e.scratch.logitsPtr
+	vocab := e.Config.VocabSize
+	if vocab <= 0 || vocab > len(e.scratch.logitsPtr) {
+		return e.scratch.logitsPtr
+	}
+	return e.scratch.logitsPtr[:vocab]
 }
 
 // CopyF32OnGPU copies n float32 elements between two BDA device addresses using BuildCopyF32.

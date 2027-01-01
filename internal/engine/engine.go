@@ -25,6 +25,7 @@ type Options struct {
 	GPUSpec           string
 	MaxContext        int
 	MaxBatch          int
+	MaxVerify         int
 	EnableGPUProf     bool
 	EnablePrefixCache bool
 }
@@ -58,6 +59,7 @@ type Engine struct {
 	Tokenizer     *tokenizer.Tokenizer
 	MaxCtx        int
 	MaxBatch      int
+	MaxVerify     int
 	ctx           *vk.Context
 	pipes         *Pipelines
 	pool          *vk.CommandPool
@@ -183,7 +185,11 @@ func LoadModel(opts Options) (*Engine, error) {
 	if maxBatch > MaxBatchLimit {
 		return nil, fmt.Errorf("max batch %d exceeds limit %d", maxBatch, MaxBatchLimit)
 	}
-	e := &Engine{MaxCtx: opts.MaxContext, MaxBatch: maxBatch}
+	maxVerify := max(maxBatch, opts.MaxVerify)
+	if maxVerify > MaxBatchLimit {
+		return nil, fmt.Errorf("max verify %d exceeds limit %d", maxVerify, MaxBatchLimit)
+	}
+	e := &Engine{MaxCtx: opts.MaxContext, MaxBatch: maxBatch, MaxVerify: maxVerify}
 	t0 := time.Now()
 	gf, err := gguf.Open(opts.ModelPath, gguf.OpenOptions{Mmap: true})
 	if err != nil {
@@ -286,7 +292,7 @@ func (e *Engine) initLoadGPU(opts Options, gf *gguf.File) error {
 	}
 	e.layers, _ = assembleLayers(e.Config, tmap, e.kvBuf.BDA, e.MaxCtx, e.MaxBatch)
 
-	if e.scratch, err = allocScratch(e.ctx, e.Config, e.MaxBatch); err != nil {
+	if e.scratch, err = allocScratch(e.ctx, e.Config, e.MaxVerify); err != nil {
 		return err
 	}
 	if opts.EnablePrefixCache {

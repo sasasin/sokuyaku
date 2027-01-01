@@ -253,6 +253,10 @@ func (e *Engine) ForwardBatchStepEx(items []BatchItem, wantLogits bool, needArgm
 	if err := e.validateBatchItems(items); err != nil {
 		return nil, err
 	}
+	return e.executeBatchStep(items, wantLogits, needArgmax)
+}
+
+func (e *Engine) executeBatchStep(items []BatchItem, wantLogits bool, needArgmax bool) ([]int32, error) {
 	if len(items) == 1 && items[0].Slot == 0 {
 		tok, err := e.ForwardStepEx(items[0].Token, items[0].Pos, wantLogits, needArgmax)
 		if err != nil {
