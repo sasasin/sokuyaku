@@ -181,12 +181,16 @@ func (e *Engine) validateBatchItems(items []BatchItem) error {
 }
 
 func (e *Engine) recordBatchHead(cb *vk.CommandBuffer, batch uint32, wantLogits, allowCoop bool) error {
+	return e.recordBatchHeadAt(cb, e.scratch.normed, batch, wantLogits, allowCoop)
+}
+
+func (e *Engine) recordBatchHeadAt(cb *vk.CommandBuffer, normedAddr uint64, batch uint32, wantLogits, allowCoop bool) error {
 	vocab := uint32(e.Config.VocabSize)
 	var err error
 	if allowCoop && batch >= 4 && batch <= 16 && e.pipes.coopMMVQQ6K != nil && e.pipes.coopMMVQQ4K != nil {
-		err = e.recordCoopMMVQ(cb, e.output, e.scratch.normed, e.scratch.logits, batch)
+		err = e.recordCoopMMVQ(cb, e.output, normedAddr, e.scratch.logits, batch)
 	} else {
-		err = e.recordMatVecBatch(cb, e.output, e.scratch.normed, e.scratch.logits, batch, allowCoop)
+		err = e.recordMatVecBatch(cb, e.output, normedAddr, e.scratch.logits, batch, allowCoop)
 	}
 	if err != nil {
 		return err

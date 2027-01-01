@@ -280,13 +280,15 @@ func (s *BatchScheduler) maybeSavePrefixes(active []*schedReq) {
 	}
 }
 
-func (s *BatchScheduler) buildMixedChunk(active []*schedReq) (allItems []BatchItem, outReqs []*schedReq, inOut map[*schedReq]bool) {
+func (s *BatchScheduler) buildMixedChunk(active []*schedReq) (allItems []BatchItem, outIndices []int, outReqs []*schedReq, inOut map[*schedReq]bool) {
 	budget := prefillMaxT
 	outItems := make([]BatchItem, 0, len(active))
+	outIndices = make([]int, 0, len(active))
 	outReqs = make([]*schedReq, 0, len(active))
 	inOut = make(map[*schedReq]bool, len(active))
 	for _, r := range active {
 		if r.inDecode {
+			outIndices = append(outIndices, len(outItems))
 			outItems = append(outItems, BatchItem{Token: r.nextTok, Pos: r.pos, Slot: r.slot})
 			outReqs = append(outReqs, r)
 			inOut[r] = true
@@ -294,6 +296,7 @@ func (s *BatchScheduler) buildMixedChunk(active []*schedReq) (allItems []BatchIt
 			continue
 		}
 		if r.prefillIdx == len(r.req.PromptIDs)-1 {
+			outIndices = append(outIndices, len(outItems))
 			outItems = append(outItems, BatchItem{Token: r.req.PromptIDs[r.prefillIdx], Pos: r.pos, Slot: r.slot})
 			outReqs = append(outReqs, r)
 			inOut[r] = true
@@ -302,6 +305,7 @@ func (s *BatchScheduler) buildMixedChunk(active []*schedReq) (allItems []BatchIt
 	}
 
 	var prefixItems []BatchItem
+	baseOff := len(outItems)
 	for _, r := range active {
 		if budget <= 0 || r.inDecode || r.prefillIdx >= len(r.req.PromptIDs)-1 {
 			continue
@@ -309,10 +313,11 @@ func (s *BatchScheduler) buildMixedChunk(active []*schedReq) (allItems []BatchIt
 		lastIdx := len(r.req.PromptIDs) - 1
 		remTotal := len(r.req.PromptIDs) - r.prefillIdx
 		if remTotal <= budget {
-			for j := r.prefillIdx; j < lastIdx; j++ {
+			// Keep the entire remaining prompt contiguous so FlashAttention covers the full span.
+			for j := r.prefillIdx; j <= lastIdx; j++ {
 				prefixItems = append(prefixItems, BatchItem{Token: r.req.PromptIDs[j], Pos: j, Slot: r.slot})
 			}
-			outItems = append(outItems, BatchItem{Token: r.req.PromptIDs[lastIdx], Pos: lastIdx, Slot: r.slot})
+			outIndices = append(outIndices, baseOff+len(prefixItems)-1)
 			outReqs = append(outReqs, r)
 			inOut[r] = true
 			r.prefillIdx = lastIdx
@@ -328,12 +333,12 @@ func (s *BatchScheduler) buildMixedChunk(active []*schedReq) (allItems []BatchIt
 		r.pos += take
 		budget -= take
 	}
-	return append(outItems, prefixItems...), outReqs, inOut
+	return append(outItems, prefixItems...), outIndices, outReqs, inOut
 }
 
 func (s *BatchScheduler) stepMixedChunk(active []*schedReq) []*schedReq {
-	allItems, outReqs, inOut := s.buildMixedChunk(active)
-	nextToks, err := s.eng.ForwardMixedStep(allItems, len(outReqs))
+	allItems, outIndices, outReqs, inOut := s.buildMixedChunk(active)
+	nextToks, err := s.eng.ForwardMixedStepOut(allItems, outIndices)
 	if err != nil {
 		return s.failAll(active, err)
 	}
