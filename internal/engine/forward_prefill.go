@@ -41,10 +41,56 @@ func (e *Engine) recordCoopMatMul(cb *vk.CommandBuffer, w gpuTensor, xBDA, yBDA 
 	}
 }
 
+type prefillSpan struct {
+	rowOff   uint32
+	startPos uint32
+	batchT   uint32
+	slot     uint32
+}
+
 type prefillAttnMode struct {
-	contiguous bool
-	startPos   uint32
-	slot       uint32
+	attnBatchN uint32
+	spans      []prefillSpan
+}
+
+const flashAttnMinSpan = 32
+
+func (e *Engine) detectRaggedAttnMode(items []BatchItem) prefillAttnMode {
+	n := uint32(len(items))
+	if e.pipes.flashAttnPrefill == nil || n < flashAttnMinSpan {
+		return prefillAttnMode{attnBatchN: n}
+	}
+	var spans []prefillSpan
+	var firstSpanOff uint32
+	sawSpan := false
+	i := 0
+	for i < len(items) {
+		j := i + 1
+		for j < len(items) && items[j].Slot == items[i].Slot && items[j].Pos == items[j-1].Pos+1 {
+			j++
+		}
+		spanLen := uint32(j - i)
+		if spanLen >= flashAttnMinSpan {
+			if !sawSpan {
+				firstSpanOff = uint32(i)
+				sawSpan = true
+			}
+			spans = append(spans, prefillSpan{
+				rowOff:   uint32(i),
+				startPos: uint32(items[i].Pos),
+				batchT:   spanLen,
+				slot:     uint32(items[i].Slot),
+			})
+		} else if sawSpan {
+			// Non-span tokens after a large span cannot be covered by a single leading attention_gqa_batch dispatch.
+			return prefillAttnMode{attnBatchN: n}
+		}
+		i = j
+	}
+	if !sawSpan {
+		return prefillAttnMode{attnBatchN: n}
+	}
+	return prefillAttnMode{attnBatchN: firstSpanOff, spans: spans}
 }
 
 func (e *Engine) recordLayerPrefill(cb *vk.CommandBuffer, lw *gpuLayer, nextNorm uint64, batchT uint32, mode prefillAttnMode) error {
@@ -75,20 +121,22 @@ func (e *Engine) recordLayerPrefill(cb *vk.CommandBuffer, lw *gpuLayer, nextNorm
 	e.ctx.CmdBindDispatch(cb, e.pipes.qkNormRoPEKVBatch, unsafe.Pointer(&qkPC), uint32(unsafe.Sizeof(qkPC)), [3]uint32{nHead + nKV, batchT, 1})
 	e.ctx.CmdBarrierCompute(cb)
 
-	if mode.contiguous && batchT >= 32 && e.pipes.flashAttnPrefill != nil {
-		faPC := spirv.FlashAttnPrefillPC{
-			AddrQKV: e.scratch.qkv, AddrKCache: lw.kCache, AddrVCache: lw.vCache, AddrOut: e.scratch.attnOut,
-			NHead: nHead, NHeadKV: nKV, StartPos: mode.startPos, BatchT: batchT,
-			KVCap: lw.kvCap, KVWindow: lw.kvWindow, SlotStride: slotStride, SlotIdx: mode.slot, AttnScale: sc,
-		}
-		e.ctx.CmdBindDispatch(cb, e.pipes.flashAttnPrefill, unsafe.Pointer(&faPC), uint32(unsafe.Sizeof(faPC)), [3]uint32{(batchT + 63) / 64, nHead, 1})
-	} else {
+	if mode.attnBatchN > 0 {
 		attnPC := spirv.AttentionGQABatchPC{
 			AddrQKV: e.scratch.qkv, AddrKCache: lw.kCache, AddrVCache: lw.vCache, AddrOut: e.scratch.attnOut,
 			AddrMeta: e.scratch.meta, NHead: nHead, NHeadKV: nKV, KVCap: lw.kvCap,
 			KVWindow: lw.kvWindow, SlotStride: slotStride, AttnScale: sc,
 		}
-		e.ctx.CmdBindDispatch(cb, e.pipes.attentionGQABatch, unsafe.Pointer(&attnPC), uint32(unsafe.Sizeof(attnPC)), [3]uint32{attnGroupedGridX(nHead, nKV), batchT, 1})
+		e.ctx.CmdBindDispatch(cb, e.pipes.attentionGQABatch, unsafe.Pointer(&attnPC), uint32(unsafe.Sizeof(attnPC)), [3]uint32{attnGroupedGridX(nHead, nKV), mode.attnBatchN, 1})
+	}
+	for _, sp := range mode.spans {
+		faPC := spirv.FlashAttnPrefillPC{
+			AddrQKV: e.scratch.qkv, AddrKCache: lw.kCache, AddrVCache: lw.vCache, AddrOut: e.scratch.attnOut,
+			NHead: nHead, NHeadKV: nKV, StartPos: sp.startPos, BatchT: sp.batchT,
+			KVCap: lw.kvCap, KVWindow: lw.kvWindow, SlotStride: slotStride, SlotIdx: sp.slot,
+			AttnScale: sc, RowOff: sp.rowOff,
+		}
+		e.ctx.CmdBindDispatch(cb, e.pipes.flashAttnPrefill, unsafe.Pointer(&faPC), uint32(unsafe.Sizeof(faPC)), [3]uint32{(sp.batchT + 63) / 64, nHead, 1})
 	}
 	e.ctx.CmdBarrierCompute(cb)
 
@@ -160,9 +208,28 @@ func (e *Engine) recordSingleHead(cb *vk.CommandBuffer, normedAddr uint64, wantL
 }
 
 type raggedHeadCfg struct {
-	numOutputs int
-	lastRow    bool
+	outIndices []int
 	wantLogits bool
+}
+
+func seqIndices(n int) []int {
+	if n <= 0 {
+		return nil
+	}
+	out := make([]int, n)
+	for i := range n {
+		out[i] = i
+	}
+	return out
+}
+
+func isContiguousLeading(indices []int) bool {
+	for i, idx := range indices {
+		if idx != i {
+			return false
+		}
+	}
+	return true
 }
 
 func (e *Engine) prefillChunk(tokens []int32, startPos, slot int, wantLogits, needArgmax bool) (int32, error) {
@@ -170,38 +237,48 @@ func (e *Engine) prefillChunk(tokens []int32, startPos, slot int, wantLogits, ne
 	for i, tok := range tokens {
 		items[i] = BatchItem{Token: tok, Pos: startPos + i, Slot: slot}
 	}
-	head := raggedHeadCfg{lastRow: true, wantLogits: wantLogits}
+	head := raggedHeadCfg{wantLogits: wantLogits}
 	if needArgmax || wantLogits {
-		head.numOutputs = 1
+		head.outIndices = []int{len(tokens) - 1}
 	}
-	out, err := e.runRaggedChunk(items, head, prefillAttnMode{
-		contiguous: true,
-		startPos:   uint32(startPos),
-		slot:       uint32(slot),
-	})
+	mode := prefillAttnMode{attnBatchN: uint32(len(tokens))}
+	if len(tokens) >= flashAttnMinSpan && e.pipes.flashAttnPrefill != nil {
+		mode = prefillAttnMode{
+			spans: []prefillSpan{{startPos: uint32(startPos), batchT: uint32(len(tokens)), slot: uint32(slot)}},
+		}
+	}
+	out, err := e.runRaggedChunk(items, head, mode)
 	if err != nil || len(out) == 0 {
 		return 0, err
 	}
 	return out[0], nil
 }
 
-func (e *Engine) recordRaggedHead(cb *vk.CommandBuffer, batchT, d uint32, head raggedHeadCfg) error {
-	if head.numOutputs <= 0 && !head.wantLogits {
+func (e *Engine) recordRaggedHead(cb *vk.CommandBuffer, d uint32, head raggedHeadCfg) error {
+	nOut := len(head.outIndices)
+	if nOut == 0 && !head.wantLogits {
 		return nil
 	}
-	if head.numOutputs == 1 {
-		normedAddr := e.scratch.normed
-		if head.lastRow {
-			normedAddr += uint64(batchT-1) * uint64(d) * 4
-		}
+	if nOut == 1 {
+		normedAddr := e.scratch.normed + uint64(head.outIndices[0])*uint64(d)*4
 		return e.recordSingleHead(cb, normedAddr, head.wantLogits)
 	}
-	return e.recordBatchHead(cb, uint32(head.numOutputs), head.wantLogits, true)
+	normedAddr := e.scratch.normed
+	if !isContiguousLeading(head.outIndices) {
+		rowBytes := uint64(d) * 4
+		for k, idx := range head.outIndices {
+			e.pipes.DispatchCopyF32(cb, e.scratch.normed+uint64(idx)*rowBytes, e.scratch.h+uint64(k)*rowBytes, d)
+		}
+		e.ctx.CmdBarrierCompute(cb)
+		normedAddr = e.scratch.h
+	}
+	return e.recordBatchHeadAt(cb, normedAddr, uint32(nOut), head.wantLogits, true)
 }
 
 func (e *Engine) runRaggedChunk(items []BatchItem, head raggedHeadCfg, mode prefillAttnMode) ([]int32, error) {
+	nOut := len(head.outIndices)
 	if head.wantLogits {
-		if err := e.ensureHostLogit(max(uint32(head.numOutputs), 1)); err != nil {
+		if err := e.ensureHostLogit(max(uint32(nOut), 1)); err != nil {
 			return nil, err
 		}
 	}
@@ -239,17 +316,17 @@ func (e *Engine) runRaggedChunk(items []BatchItem, head raggedHeadCfg, mode pref
 			return nil, err
 		}
 	}
-	if err := e.recordRaggedHead(cb, batchT, d, head); err != nil {
+	if err := e.recordRaggedHead(cb, d, head); err != nil {
 		return nil, err
 	}
 	if err := e.finishBatchCB(cb); err != nil {
 		return nil, err
 	}
-	if head.numOutputs <= 0 && !head.wantLogits {
+	if nOut == 0 && !head.wantLogits {
 		return nil, nil
 	}
-	out := make([]int32, head.numOutputs)
-	for i := range head.numOutputs {
+	out := make([]int32, nOut)
+	for i := range nOut {
 		out[i] = int32(e.scratch.hostToks[i])
 	}
 	return out, nil
@@ -273,19 +350,34 @@ func (e *Engine) validateRaggedItems(items []BatchItem, label string) error {
 // ForwardMixedStep executes a single chunked prefill + decode ragged batch (up to prefillMaxT tokens)
 // and computes lm_head/argmax for the leading numOutputs items.
 func (e *Engine) ForwardMixedStep(items []BatchItem, numOutputs int) ([]int32, error) {
+	if numOutputs < 0 || numOutputs > len(items) || numOutputs > e.MaxBatch {
+		return nil, fmt.Errorf("mixed step numOutputs %d out of range [0, %d]", numOutputs, min(len(items), e.MaxBatch))
+	}
+	return e.ForwardMixedStepOut(items, seqIndices(numOutputs))
+}
+
+// ForwardMixedStepOut executes a single chunked prefill + decode ragged batch (up to prefillMaxT tokens),
+// automatically dispatching FlashAttention for contiguous spans (>= 32 tokens), and computes
+// lm_head/argmax for the specified outIndices rows.
+func (e *Engine) ForwardMixedStepOut(items []BatchItem, outIndices []int) ([]int32, error) {
 	if !e.HasCoopMat() {
 		return nil, fmt.Errorf("cooperative matrix prefill unavailable")
 	}
 	if len(items) == 0 || len(items) > prefillMaxT {
 		return nil, fmt.Errorf("mixed step length %d out of range [1, %d]", len(items), prefillMaxT)
 	}
-	if numOutputs < 0 || numOutputs > len(items) || numOutputs > e.MaxBatch {
-		return nil, fmt.Errorf("mixed step numOutputs %d out of range [0, %d]", numOutputs, min(len(items), e.MaxBatch))
+	if len(outIndices) > len(items) || len(outIndices) > e.MaxBatch {
+		return nil, fmt.Errorf("mixed step outIndices length %d out of range [0, %d]", len(outIndices), min(len(items), e.MaxBatch))
+	}
+	for i, idx := range outIndices {
+		if idx < 0 || idx >= len(items) {
+			return nil, fmt.Errorf("mixed step outIndices[%d]=%d out of range [0, %d)", i, idx, len(items))
+		}
 	}
 	if err := e.validateRaggedItems(items, "mixed step"); err != nil {
 		return nil, err
 	}
-	return e.runRaggedChunk(items, raggedHeadCfg{numOutputs: numOutputs}, prefillAttnMode{})
+	return e.runRaggedChunk(items, raggedHeadCfg{outIndices: outIndices}, e.detectRaggedAttnMode(items))
 }
 
 // ForwardPrefillRagged populates KV caches across multiple slots/positions in shared CoopMat chunks of up to prefillMaxT.

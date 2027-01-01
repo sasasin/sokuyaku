@@ -320,9 +320,10 @@ func hasPendingPrefill(active []*specSchedReq) bool {
 	return false
 }
 
-func buildSpecPrefillChunk(active []*specSchedReq) (items []BatchItem, outReqs []*specSchedReq) {
+func buildSpecPrefillChunk(active []*specSchedReq) (items []BatchItem, outIndices []int, outReqs []*specSchedReq) {
 	budget := prefillMaxT
 	outItems := make([]BatchItem, 0, len(active))
+	outIndices = make([]int, 0, len(active))
 	outReqs = make([]*specSchedReq, 0, len(active))
 	for _, r := range active {
 		if budget <= 0 || r.inDecode {
@@ -330,6 +331,7 @@ func buildSpecPrefillChunk(active []*specSchedReq) (items []BatchItem, outReqs [
 		}
 		lastIdx := len(r.req.PromptIDs) - 1
 		if r.prefillIdx == lastIdx {
+			outIndices = append(outIndices, len(outItems))
 			outItems = append(outItems, BatchItem{Token: r.req.PromptIDs[lastIdx], Pos: lastIdx, Slot: r.slot})
 			outReqs = append(outReqs, r)
 			r.prefillIdx = len(r.req.PromptIDs)
@@ -337,6 +339,7 @@ func buildSpecPrefillChunk(active []*specSchedReq) (items []BatchItem, outReqs [
 		}
 	}
 	var prefixItems []BatchItem
+	baseOff := len(outItems)
 	for _, r := range active {
 		if budget <= 0 || r.inDecode || r.prefillIdx >= len(r.req.PromptIDs) {
 			continue
@@ -344,10 +347,10 @@ func buildSpecPrefillChunk(active []*specSchedReq) (items []BatchItem, outReqs [
 		lastIdx := len(r.req.PromptIDs) - 1
 		remTotal := len(r.req.PromptIDs) - r.prefillIdx
 		if remTotal <= budget {
-			for j := r.prefillIdx; j < lastIdx; j++ {
+			for j := r.prefillIdx; j <= lastIdx; j++ {
 				prefixItems = append(prefixItems, BatchItem{Token: r.req.PromptIDs[j], Pos: j, Slot: r.slot})
 			}
-			outItems = append(outItems, BatchItem{Token: r.req.PromptIDs[lastIdx], Pos: lastIdx, Slot: r.slot})
+			outIndices = append(outIndices, baseOff+len(prefixItems)-1)
 			outReqs = append(outReqs, r)
 			r.prefillIdx = len(r.req.PromptIDs)
 			budget -= remTotal
@@ -361,18 +364,18 @@ func buildSpecPrefillChunk(active []*specSchedReq) (items []BatchItem, outReqs [
 		r.pos = r.prefillIdx
 		budget -= take
 	}
-	return append(outItems, prefixItems...), outReqs
+	return append(outItems, prefixItems...), outIndices, outReqs
 }
 
 func (s *SpeculativeBatchScheduler) stepPrefillChunk(active []*specSchedReq) []*specSchedReq {
-	items, outReqs := buildSpecPrefillChunk(active)
+	items, outIndices, outReqs := buildSpecPrefillChunk(active)
 	if len(items) == 0 {
 		return active
 	}
 	if err := s.se.draft.ForwardPrefillRagged(items); err != nil {
 		return s.failAll(active, err)
 	}
-	firstToks, err := s.se.target.ForwardMixedStep(items, len(outReqs))
+	firstToks, err := s.se.target.ForwardMixedStepOut(items, outIndices)
 	if err != nil {
 		return s.failAll(active, err)
 	}

@@ -15,7 +15,7 @@ type FlashAttnPrefillPC struct {
 	SlotStride uint32
 	SlotIdx    uint32
 	AttnScale  float32
-	Pad0       uint32
+	RowOff     uint32
 }
 
 const (
@@ -47,6 +47,7 @@ type flashAttnState struct {
 	kvCap, kvWindow     uint32
 	slotStride, slotIdx uint32
 	attnScale           uint32
+	rowOff              uint32
 	lid, wave, lane     uint32
 	h, wgQ0             uint32
 	hkU64Off, kvU64Dim  uint32
@@ -132,6 +133,7 @@ func (st *flashAttnState) initCoords() {
 	st.slotStride = kb.LoadPC(10, kb.TU32)
 	st.slotIdx = kb.LoadPC(11, kb.TU32)
 	st.attnScale = kb.LoadPC(12, kb.TF32)
+	st.rowOff = kb.LoadPC(13, kb.TU32)
 
 	st.lid = kb.LocalIdx()
 	st.wave = kb.Shr(st.lid, kb.C5)
@@ -173,7 +175,7 @@ func (st *flashAttnState) emitPrologue() uint32 {
 		kb.StoreLocal(p0, kb.C0)
 		kb.StoreLocal(p1, kb.C0)
 		kb.If(kb.ULt(qRow, st.batchT), func() {
-			idx := kb.IAdd(kb.IMul(qRow, qkvRowV4), kb.IAdd(hV4Off, v4))
+			idx := kb.IAdd(kb.IMul(kb.IAdd(st.rowOff, qRow), qkvRowV4), kb.IAdd(hV4Off, v4))
 			qv := kb.LoadVec4F32(st.qkvV4, idx)
 			q0 := kb.FMul(kb.Extract(kb.TF32, qv, 0), st.attnScale)
 			q1 := kb.FMul(kb.Extract(kb.TF32, qv, 1), st.attnScale)
@@ -341,7 +343,7 @@ func (st *flashAttnState) emitEpilogue() {
 	lVal := kb.LoadSharedF32(st.rowL, st.ptrRL, st.rmIdx)
 	invL := kb.Select(kb.TF32, kb.FGt(lVal, kb.CF0), kb.FDiv(kb.CF1, lVal), kb.CF0)
 	sRowBase := kb.IAdd(st.sWaveOff, kb.Shl(st.rLoc, kb.C4))
-	outRowBase := kb.IAdd(kb.IMul(kb.IAdd(kb.IMul(st.qRow, st.nHead), st.h), kb.C32), kb.Shr(st.cHalf, kb.C2))
+	outRowBase := kb.IAdd(kb.IMul(kb.IAdd(kb.IMul(kb.IAdd(st.rowOff, st.qRow), st.nHead), st.h), kb.C32), kb.Shr(st.cHalf, kb.C2))
 	rowOk := kb.ULt(st.qRow, st.batchT)
 
 	for d := range faHeadTile {

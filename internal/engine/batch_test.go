@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/sasasin/sokuyaku/internal/modelpath"
+	"github.com/sasasin/sokuyaku/internal/vk"
 )
 
 func TestBatch1vsBatch8ExactMatch(t *testing.T) {
@@ -296,6 +297,98 @@ func TestBatchSchedulerCancellation(t *testing.T) {
 	if err != nil || len(res.Tokens) == 0 {
 		t.Fatalf("post-cancel generate failed: res=%v err=%v", res, err)
 	}
+}
+
+func TestDetectRaggedAttnMode(t *testing.T) {
+	e := &Engine{pipes: &Pipelines{flashAttnPrefill: &vk.ComputePipeline{}}}
+	makeSpan := func(slot, start, n int) []BatchItem {
+		out := make([]BatchItem, n)
+		for i := range n {
+			out[i] = BatchItem{Token: 1, Pos: start + i, Slot: slot}
+		}
+		return out
+	}
+
+	// Single contiguous span >= 32 -> FlashAttention only.
+	m := e.detectRaggedAttnMode(makeSpan(0, 0, 128))
+	if m.attnBatchN != 0 || len(m.spans) != 1 || m.spans[0].rowOff != 0 || m.spans[0].batchT != 128 {
+		t.Fatalf("single span unexpected: %+v", m)
+	}
+
+	// Leading decode tokens (2) + two contiguous spans (64, 96).
+	items := append([]BatchItem{{Token: 1, Pos: 10, Slot: 0}, {Token: 1, Pos: 20, Slot: 1}}, makeSpan(2, 0, 64)...)
+	items = append(items, makeSpan(3, 5, 96)...)
+	m = e.detectRaggedAttnMode(items)
+	if m.attnBatchN != 2 || len(m.spans) != 2 || m.spans[0].rowOff != 2 || m.spans[1].rowOff != 66 || m.spans[1].startPos != 5 {
+		t.Fatalf("mixed spans unexpected: %+v", m)
+	}
+
+	// Short token after a large span -> safe fallback to attention_gqa_batch for all.
+	bad := append(makeSpan(0, 0, 64), BatchItem{Token: 1, Pos: 9, Slot: 1})
+	m = e.detectRaggedAttnMode(bad)
+	if m.attnBatchN != uint32(len(bad)) || len(m.spans) != 0 {
+		t.Fatalf("fallback unexpected: %+v", m)
+	}
+}
+
+func TestRaggedFlashAttnSpanExactMatch08B(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping ragged FlashAttention GPU test in -short mode")
+	}
+	modelPath, err := modelpath.Resolve(modelpath.Options{Size: "0.8b"})
+	if err != nil {
+		t.Skipf("0.8b model not cached: %v", err)
+	}
+	eng, err := LoadModel(Options{ModelPath: modelPath, MaxContext: 4096, MaxBatch: 8})
+	if err != nil {
+		t.Fatalf("LoadModel: %v", err)
+	}
+	defer eng.Close()
+
+	g := loadGolden08B(t)
+	pA := g.Entries[4].TokenIDs
+	pB := makeRepeatedPrompt(g.Entries[4].TokenIDs, 180)
+	wantA, err := eng.ForwardPrefill(pA, 0, 0, false, true)
+	if err != nil {
+		t.Fatalf("ref A: %v", err)
+	}
+	wantB, err := eng.ForwardPrefill(pB, 0, 1, false, true)
+	if err != nil {
+		t.Fatalf("ref B: %v", err)
+	}
+
+	items := make([]BatchItem, 0, len(pA)+len(pB))
+	for i, tok := range pA {
+		items = append(items, BatchItem{Token: tok, Pos: i, Slot: 2})
+	}
+	for i, tok := range pB {
+		items = append(items, BatchItem{Token: tok, Pos: i, Slot: 3})
+	}
+	outIndices := []int{len(pA) - 1, len(pA) + len(pB) - 1}
+	got, err := eng.ForwardMixedStepOut(items, outIndices)
+	if err != nil {
+		t.Fatalf("ForwardMixedStepOut: %v", err)
+	}
+	if len(got) != 2 || got[0] != wantA || got[1] != wantB {
+		t.Fatalf("ragged FlashAttn mismatch: got=%v want=[%d %d]", got, wantA, wantB)
+	}
+
+	// Verify 2048-tok chunked BatchScheduler matches single-stream prefill + decode.
+	long2048 := makeRepeatedPrompt(g.Entries[4].TokenIDs, 2048)
+	wantLong, err := eng.Generate(context.Background(), GenerateRequest{PromptIDs: long2048, MaxTokens: 16})
+	if err != nil {
+		t.Fatalf("ref 2048: %v", err)
+	}
+	sched := NewBatchScheduler(eng)
+	defer sched.Close()
+	gotLong, err := sched.Generate(context.Background(), GenerateRequest{PromptIDs: long2048, MaxTokens: 16})
+	if err != nil {
+		t.Fatalf("sched 2048: %v", err)
+	}
+	if !slices.Equal(gotLong.Tokens, wantLong.Tokens) {
+		t.Fatalf("2048-tok scheduler mismatch:\n  got =%v\n  want=%v", gotLong.Tokens, wantLong.Tokens)
+	}
+	t.Logf("ragged FlashAttn exact match PASS (spans=[%d,%d], 2048-tok prefill=%.1fms)", len(pA), len(pB), gotLong.PrefillMS)
 }
 
 func TestBatchSchedulerGenerateAll(t *testing.T) {
