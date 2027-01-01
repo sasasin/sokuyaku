@@ -7,6 +7,7 @@ import (
 
 // LoadProfile tracks model-file mapping, parsing, and GPU upload wall times.
 type LoadProfile struct {
+	TotalMS          float64
 	ModelOpenMS      float64
 	TokenizerBuildMS float64
 	WeightUploadMS   float64
@@ -82,6 +83,9 @@ func (sp *SessionProfile) Merge(other *SessionProfile) {
 	if sp == nil || other == nil {
 		return
 	}
+	if other.Load.TotalMS > sp.Load.TotalMS {
+		sp.Load.TotalMS = other.Load.TotalMS
+	}
 	sp.Load.ModelOpenMS += other.Load.ModelOpenMS
 	sp.Load.TokenizerBuildMS += other.Load.TokenizerBuildMS
 	sp.Load.WeightUploadMS += other.Load.WeightUploadMS
@@ -143,7 +147,10 @@ func (sp *SessionProfile) FormatSummary() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "=== Stage Profile (wall=%.2f ms) ===\n", sp.TotalWallMS)
 
-	loadTotal := sp.Load.ModelOpenMS + sp.Load.TokenizerBuildMS + sp.Load.WeightUploadMS + sp.Load.PipelineBuildMS
+	loadTotal := sp.Load.TotalMS
+	if loadTotal <= 0 {
+		loadTotal = sp.Load.ModelOpenMS + sp.Load.TokenizerBuildMS + sp.Load.WeightUploadMS + sp.Load.PipelineBuildMS
+	}
 	if loadTotal > 0 || sp.Load.ModelBytes > 0 {
 		fmt.Fprintf(&b, "[Load] total=%.2f ms | open=%.2f tok=%.2f upload=%.2f pipe=%.2f | bytes=%d\n",
 			loadTotal, sp.Load.ModelOpenMS, sp.Load.TokenizerBuildMS, sp.Load.WeightUploadMS, sp.Load.PipelineBuildMS, sp.Load.ModelBytes)
