@@ -38,6 +38,7 @@ type Pipelines struct {
 	coopMatMulQ6K           *vk.ComputePipeline
 	coopMMVQQ4K             *vk.ComputePipeline
 	coopMMVQQ6K             *vk.ComputePipeline
+	flashAttnPrefill        *vk.ComputePipeline
 	repackQ4KSoA            *vk.ComputePipeline
 	repackQ6KSoA            *vk.ComputePipeline
 	named                   []*vk.ComputePipeline
@@ -310,6 +311,14 @@ func initPipelinesPrefill(ctx *vk.Context, p *Pipelines) error {
 	p.coopMMVQQ6K.Name = "coop_mmvq_q6k"
 	ctx.SetPipelineName(p.coopMMVQQ6K, "coop_mmvq_q6k")
 	p.named = append(p.named, p.coopMMVQQ6K)
+
+	var faPC spirv.FlashAttnPrefillPC
+	if p.flashAttnPrefill, err = ctx.CreateComputePipeline(spirv.BuildFlashAttnPrefill(), uint32(unsafe.Sizeof(faPC)), 32); err != nil {
+		return fmt.Errorf("create flash_attn_prefill: %w", err)
+	}
+	p.flashAttnPrefill.Name = "flash_attn_prefill"
+	ctx.SetPipelineName(p.flashAttnPrefill, "flash_attn_prefill")
+	p.named = append(p.named, p.flashAttnPrefill)
 	return nil
 }
 
@@ -368,6 +377,7 @@ func (p *Pipelines) Close() {
 	p.coopMatMulQ6K = nil
 	p.coopMMVQQ4K = nil
 	p.coopMMVQQ6K = nil
+	p.flashAttnPrefill = nil
 	p.repackQ4KSoA = nil
 	p.repackQ6KSoA = nil
 }

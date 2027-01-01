@@ -202,3 +202,49 @@ func TestSWABoundaryWrap(t *testing.T) {
 	}
 	t.Logf("SWA wrap check passed at pos=2059 (next tok=%d)", tok)
 }
+
+func TestFlashAttnPrefillParity(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping FlashAttention prefill parity test in -short mode")
+	}
+	modelPath, err := modelpath.Resolve(modelpath.Options{Size: "0.8b"})
+	if err != nil {
+		t.Skipf("0.8b model not cached: %v", err)
+	}
+	eng, err := LoadModel(Options{ModelPath: modelPath, MaxContext: 2048})
+	if err != nil {
+		t.Fatalf("LoadModel: %v", err)
+	}
+	defer eng.Close()
+	if !eng.HasCoopMat() {
+		t.Skip("cooperative matrix unavailable")
+	}
+
+	g := loadGolden08B(t)
+	base := g.Entries[4].TokenIDs
+	for _, length := range []int{146, 1100} {
+		prompt := makeRepeatedPrompt(base, length)
+		wantTop, err := eng.ForwardPrefill(prompt, 0, 0, true, true)
+		if err != nil {
+			t.Fatalf("ForwardPrefill(%d): %v", length, err)
+		}
+		gotLogits := append([]float32(nil), eng.LastLogits()...)
+
+		var refTop int32
+		for pos, tok := range prompt {
+			refTop, err = eng.ForwardStep(tok, pos, pos == len(prompt)-1)
+			if err != nil {
+				t.Fatalf("ForwardStep(%d, pos=%d): %v", length, pos, err)
+			}
+		}
+		refLogits := eng.LastLogits()
+		cos := cosineSim(refLogits, gotLogits)
+		t.Logf("[FLASH_ATTN_PARITY] len=%d cos=%.8f prefill_top=%d step_top=%d", length, cos, wantTop, refTop)
+		if cos < 0.9999 {
+			t.Fatalf("len=%d cosine similarity %.8f < 0.9999", length, cos)
+		}
+		if wantTop != refTop {
+			t.Fatalf("len=%d argmax mismatch: prefill=%d step=%d", length, wantTop, refTop)
+		}
+	}
+}
