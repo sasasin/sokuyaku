@@ -68,6 +68,7 @@ echo "Hello world." | sokuyaku --profile --cpuprofile cpu.prof --memprofile mem.
 # HTTP サーバ常駐起動（sakutto Local server backend 互換）
 sokuyaku serve --model 0.8b --listen 127.0.0.1:8080
 sokuyaku serve --model 8b --draft-model 0.8b --listen 127.0.0.1:8080
+sokuyaku serve --model 8b --lazy-load --idle-unload 300 --listen 127.0.0.1:8080
 
 # 環境診断（Vulkan デバイス・Compute POST・モデル自動探索の確認）
 sokuyaku doctor
@@ -103,6 +104,8 @@ sokuyaku --help
 - `--max-tokens`: 最大生成トークン数（既定: `2048`）
 - `--max-batch`: ドキュメント翻訳・`serve` の最大並列バッチ数（`1..64`、既定: `8`）
 - `--listen`: `serve` の待受アドレス（既定: `127.0.0.1:8080`）
+- `--lazy-load`: `serve` 起動時にモデルをロードせず、初回リクエスト時にロードする
+- `--idle-unload`: `serve` で無通信が指定秒数続いたらモデルを解放する（`0` で無効、既定: `0`）
 - `--ctx`: 最大コンテキスト長（既定: `16384`）
 - `--profile`: 実行後にステージ別プロファイルを標準エラーへ出力
 - `--cpuprofile`: Go CPU プロファイル出力先（任意）
