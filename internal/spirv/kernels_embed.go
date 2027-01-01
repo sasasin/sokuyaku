@@ -1,11 +1,12 @@
 package spirv
 
-// EmbedQ4KPC is the push-constant layout for BuildEmbedLookupQ4K (24 bytes).
+// EmbedQ4KPC is the push-constant layout for BuildEmbedLookupQ4K (32 bytes).
 type EmbedQ4KPC struct {
-	AddrW   uint64
-	AddrOut uint64
-	Row     uint32
-	Cols    uint32
+	AddrW    uint64
+	AddrOut  uint64
+	AddrMeta uint64
+	Cols     uint32
+	Pad0     uint32
 }
 
 // decodeQ4KScaleMin decodes (sc, m) as float32 for sub-block j (0..7) inside a Q4_K block.
@@ -34,18 +35,19 @@ func decodeQ4KScaleMin(kb *KernelBuilder, wU8, scalesOff, j uint32) (scF, mF uin
 	return kb.U32ToF32(sc), kb.U32ToF32(m)
 }
 
-// BuildEmbedLookupQ4K dequantizes one Q4_K row into FP32 output.
+// BuildEmbedLookupQ4K dequantizes one Q4_K row indexed by meta[0] into FP32 output.
 // Dispatch: gx = Cols/256, gy = 1, gz = 1, local_size_x = 128.
 func BuildEmbedLookupQ4K() []uint32 {
-	types := []uint32{PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32}
-	offsets := []uint32{0, 8, 16, 20}
+	types := []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32}
+	offsets := []uint32{0, 8, 16, 24, 28}
 	kb := NewKernelBuilder(128, types, offsets, false)
 	kb.BeginMain(128)
 
 	wU8 := kb.U64ToBuf(kb.PtrBufU8, kb.LoadPC(0, kb.TU64))
 	outF32 := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(1, kb.TU64))
-	row := kb.LoadPC(2, kb.TU32)
+	meta := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(2, kb.TU64))
 	cols := kb.LoadPC(3, kb.TU32)
+	row := kb.LoadU32(meta, kb.C0)
 
 	c144 := kb.M.ConstantU32(kb.TU32, 144)
 	c256 := kb.M.ConstantU32(kb.TU32, 256)
