@@ -16,7 +16,25 @@ type BatchItem struct {
 	Slot  int
 }
 
+func (e *Engine) recordCoopMMVQ(cb *vk.CommandBuffer, w gpuTensor, xBDA, yBDA uint64, batch uint32) error {
+	gx := (w.rows + 31) / 32
+	pc := spirv.CoopMatMulPC{AddrW: w.bda, AddrX: xBDA, AddrY: yBDA, Rows: w.rows, Cols: w.cols, BatchT: batch}
+	switch w.typ {
+	case gguf.TypeQ4_K:
+		e.ctx.CmdBindDispatch(cb, e.pipes.coopMMVQQ4K, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), [3]uint32{gx, 1, 1})
+		return nil
+	case gguf.TypeQ6_K:
+		e.ctx.CmdBindDispatch(cb, e.pipes.coopMMVQQ6K, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), [3]uint32{gx, 1, 1})
+		return nil
+	default:
+		return fmt.Errorf("unsupported CoopMMVQ tensor type %s", w.typ)
+	}
+}
+
 func (e *Engine) recordMatVecBatch(cb *vk.CommandBuffer, w gpuTensor, xBDA, yBDA uint64, batch uint32) error {
+	if batch >= 6 && batch <= 16 && e.Config.EmbeddingLength >= 2560 && e.pipes.coopMMVQQ4K != nil && e.pipes.coopMMVQQ6K != nil {
+		return e.recordCoopMMVQ(cb, w, xBDA, yBDA, batch)
+	}
 	gx := (w.rows + 3) / 4
 	switch w.typ {
 	case gguf.TypeQ4_K:

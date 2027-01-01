@@ -13,6 +13,8 @@ var spirvParityGolden = map[string]string{
 	"attention_gqa_batch":         "9a5728242e13645245bbc0c30bd18ba7e8eaa41c1418eda038391b11432d4218",
 	"coop_matmul_q4k":             "742e7cd717c999a23b16f04de00f5539ba3c6348c4154fadaab612c0991afc13",
 	"coop_matmul_q6k":             "09568d39e136dd722bfddcad50c3a17716d1a2d9dd41120adbce14a1f9a9c72c",
+	"coop_mmvq_q4k":               "e8b4873d0662e909967a9d6f70ef8b7e65f30076ba445a904997621750dffd06",
+	"coop_mmvq_q6k":               "59b0beb6251c470cdde6369b1c4bb2403e690e8ffb023d92904ddc915d41c4c4",
 	"copy_f32":                    "5ee9e139fda885717acbee279522a1784c98d9d1fd48e30e705c0a925a502705",
 	"embed_q4k":                   "3785406946c2a405f1ffec3c2ce5e950463342c9f9f8ec96412f7b480080e950",
 	"embed_q4k_batch":             "2edba4b142dae8df3b1540c5e51c646cb460d54a93396e1229ba8c56fafee9d9",
