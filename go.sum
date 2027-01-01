@@ -2,8 +2,6 @@ github.com/JohannesKaufmann/dom v0.3.2 h1:CjSRebPHuAIPrTsUt49gE40LLMhiDirSXDvg7U
 github.com/JohannesKaufmann/dom v0.3.2/go.mod h1:ZLEk6atTfDYlJEReFysbpcBJB3YH0xGO++cSY2FkZp0=
 github.com/JohannesKaufmann/html-to-markdown/v2 v2.6.0 h1:QYRXHvzkCxo+lTcorMq957fTJbAIA8Ztj0lxn4A43PA=
 github.com/JohannesKaufmann/html-to-markdown/v2 v2.6.0/go.mod h1:9OyNbX+T6c9edSCFDmtVO2GXaqnFZPlqKil0EY3QJk4=
-github.com/dslipak/pdf v0.0.2 h1:djAvcM5neg9Ush+zR6QXB+VMJzR6TdnX766HPIg1JmI=
-github.com/dslipak/pdf v0.0.2/go.mod h1:2L3SnkI9cQwnAS9gfPz2iUoLC0rUZwbucpbKi5R1mUo=
 github.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=
 github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
 github.com/rivo/uniseg v0.4.7 h1:WUdvkW8uEhrYfLC4ZzdpI2ztxP1I582+49Oc5Mq64VQ=

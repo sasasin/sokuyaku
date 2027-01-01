@@ -2,6 +2,7 @@ package docconv
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -20,8 +21,6 @@ func TestDetectFormat(t *testing.T) {
 		body string
 		want Format
 	}{
-		{"pdf magic overrides ext", "text/plain", "a.txt", "%PDF-1.7\n...", FormatPDF},
-		{"pdf content type", "application/pdf; charset=binary", "https://example.com/doc", "", FormatPDF},
 		{"html content type", "text/html; charset=utf-8", "https://example.com/", "", FormatHTML},
 		{"html extension", "", "page.HTML?v=1", "hello", FormatHTML},
 		{"html sniff", "", "", "<!DOCTYPE html><html><body>hi</body></html>", FormatHTML},
@@ -77,5 +76,76 @@ func TestLoadSourceAllKinds(t *testing.T) {
 
 	if prof.Documents != 3 || prof.InputBytes == 0 {
 		t.Fatalf("unexpected DocConvProfile: %+v", prof)
+	}
+}
+
+func TestLoadSourceRejectsUnsupportedFormat(t *testing.T) {
+	tmp := t.TempDir()
+
+	writeFile := func(name string, data []byte) string {
+		p := filepath.Join(tmp, name)
+		if err := os.WriteFile(p, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	tiffFile := writeFile("scan.tiff", []byte("II*\x00\x08\x00\x00\x00"))
+	docxFile := writeFile("doc.docx", []byte("PK\x03\x04\x14\x00\x00\x00"))
+	mp4File := writeFile("clip.mp4", []byte("\x00\x00\x00\x18ftypisom"))
+	pngFile := writeFile("img.png", []byte("\x89PNG\r\n\x1a\n"))
+	pdfFile := writeFile("sample.bin", []byte("%PDF-1.7\n..."))
+
+	tsPDF := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/pdf; charset=binary")
+		_, _ = w.Write([]byte("raw bytes"))
+	}))
+	defer tsPDF.Close()
+
+	tsPNG := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write([]byte("\x89PNG\r\n\x1a\n"))
+	}))
+	defer tsPNG.Close()
+
+	rejectCases := []struct {
+		name  string
+		input string
+		stdin string
+	}{
+		{name: "binary tiff", input: tiffFile},
+		{name: "binary docx/zip", input: docxFile},
+		{name: "binary mp4", input: mp4File},
+		{name: "binary png", input: pngFile},
+		{name: "ascii non-text stream file", input: pdfFile},
+		{name: "ascii non-text stream stdin", input: "", stdin: "%PDF-1.7\n..."},
+		{name: "http url application/pdf", input: tsPDF.URL + "/doc"},
+		{name: "http url image/png", input: tsPNG.URL + "/img"},
+	}
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := LoadSource(context.Background(), tc.input, strings.NewReader(tc.stdin), nil)
+			if !errors.Is(err, ErrUnsupportedFormat) {
+				t.Fatalf("LoadSource(%q) err = %v, want ErrUnsupportedFormat", tc.input, err)
+			}
+		})
+	}
+
+	// Ensure valid UTF-8 prose that triggers http.DetectContentType image/audio heuristics is accepted.
+	acceptCases := []string{
+		"BM25 is a ranking function.",
+		"ID3 tags describe audio metadata.",
+		"GIF89a is an image format.",
+	}
+	for _, body := range acceptCases {
+		t.Run("accept_"+body[:4], func(t *testing.T) {
+			src, err := LoadSource(context.Background(), "", strings.NewReader(body), nil)
+			if err != nil {
+				t.Fatalf("LoadSource(%q) unexpected err = %v", body, err)
+			}
+			if src.Format != FormatText {
+				t.Fatalf("LoadSource(%q) format = %q, want %q", body, src.Format, FormatText)
+			}
+		})
 	}
 }

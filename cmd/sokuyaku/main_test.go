@@ -258,7 +258,44 @@ func TestTranslateCLISpeculative2BAnd8BExactMatch(t *testing.T) {
 	}
 }
 
-func TestTranslateCLI64ChunkPDFScaling08B(t *testing.T) {
+func TestTranslateCLIRejectsUnsupportedFormat(t *testing.T) {
+	binPath := filepath.Join(t.TempDir(), "sample.bin")
+	if err := os.WriteFile(binPath, []byte("\x89PNG\r\n\x1a\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opts, err := parseArgs([]string{binPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stdout bytes.Buffer
+	if code := runTranslate(opts, strings.NewReader(""), &stdout); code != 1 {
+		t.Fatalf("runTranslate(binary) = %d, want 1", code)
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("expected empty stdout for rejected input, got %q", stdout.String())
+	}
+}
+
+func TestTranslateCLICodeOnlyMarkdownNoModel(t *testing.T) {
+	mdPath := filepath.Join(t.TempDir(), "codeonly.md")
+	codeBlock := "```sh\necho keep\n```"
+	if err := os.WriteFile(mdPath, []byte(codeBlock+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opts, err := parseArgs([]string{mdPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stdout bytes.Buffer
+	if code := runTranslate(opts, strings.NewReader(""), &stdout); code != 0 {
+		t.Fatalf("runTranslate(code-only MD) = %d, want 0", code)
+	}
+	if !strings.Contains(stdout.String(), codeBlock) {
+		t.Fatalf("stdout missing verbatim code block %q:\n%s", codeBlock, stdout.String())
+	}
+}
+
+func TestTranslateCLI64ChunkMarkdownScaling08B(t *testing.T) {
 	if testing.Short() {
 		t.Skip("requires Vulkan GPU and 0.8b model")
 	}
@@ -271,13 +308,13 @@ func TestTranslateCLI64ChunkPDFScaling08B(t *testing.T) {
 	if len(enTexts) == 0 {
 		t.Fatal("no en_ja_* entries in benchdata.Corpus()")
 	}
-	pages := make([]string, 64)
-	for i := range pages {
-		pages[i] = enTexts[i%len(enTexts)]
+	paras := make([]string, 64)
+	for i := range paras {
+		paras[i] = enTexts[i%len(enTexts)]
 	}
 	tmpDir := t.TempDir()
-	pdfPath := filepath.Join(tmpDir, "doc64.pdf")
-	if err := os.WriteFile(pdfPath, buildMultiPageTestPDF(pages), 0o600); err != nil {
+	mdPath := filepath.Join(tmpDir, "doc64.md")
+	if err := os.WriteFile(mdPath, []byte(strings.Join(paras, "\n\n")), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -287,7 +324,7 @@ func TestTranslateCLI64ChunkPDFScaling08B(t *testing.T) {
 		outPath := filepath.Join(tmpDir, fmt.Sprintf("out_%d.md", b))
 		opts, err := parseArgs([]string{
 			"--model", "0.8b", "--from", "en", "--to", "ja", "--form", "plain",
-			"--max-tokens", "64", "--max-batch", strconv.Itoa(b), "-o", outPath, pdfPath,
+			"--max-tokens", "64", "--max-batch", strconv.Itoa(b), "-o", outPath, mdPath,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -306,15 +343,15 @@ func TestTranslateCLI64ChunkPDFScaling08B(t *testing.T) {
 			baseOut = got
 			baseMS = wallMS
 		} else if !bytes.Equal(got, baseOut) {
-			t.Fatalf("64-chunk PDF output mismatch at B=%d vs B=1 (got=%dB want=%dB)", b, len(got), len(baseOut))
+			t.Fatalf("64-chunk Markdown output mismatch at B=%d vs B=1 (got=%dB want=%dB)", b, len(got), len(baseOut))
 		}
-		t.Logf("[PDF_64CHUNK_08B] B=%d wall_ms=%.2f speedup=%.2fx", b, wallMS, baseMS/wallMS)
+		t.Logf("[MD_64CHUNK_08B] B=%d wall_ms=%.2f speedup=%.2fx", b, wallMS, baseMS/wallMS)
 	}
 }
 
-func TestTranslateCLISpeculativePDFBatched8B(t *testing.T) {
+func TestTranslateCLISpeculativeMarkdownBatched8B(t *testing.T) {
 	if testing.Short() || os.Getenv("SOKUYAKU_FULL_GATE") != "1" {
-		t.Skip("set SOKUYAKU_FULL_GATE=1 (and omit -short) to run 8b batched speculative PDF test")
+		t.Skip("set SOKUYAKU_FULL_GATE=1 (and omit -short) to run 8b batched speculative Markdown test")
 	}
 	var enTexts []string
 	for _, c := range benchdata.Corpus() {
@@ -322,13 +359,13 @@ func TestTranslateCLISpeculativePDFBatched8B(t *testing.T) {
 			enTexts = append(enTexts, c.SourceText)
 		}
 	}
-	pages := make([]string, 16)
-	for i := range pages {
-		pages[i] = enTexts[i%len(enTexts)]
+	paras := make([]string, 16)
+	for i := range paras {
+		paras[i] = enTexts[i%len(enTexts)]
 	}
 	tmpDir := t.TempDir()
-	pdfPath := filepath.Join(tmpDir, "doc16.pdf")
-	if err := os.WriteFile(pdfPath, buildMultiPageTestPDF(pages), 0o600); err != nil {
+	mdPath := filepath.Join(tmpDir, "doc16.md")
+	if err := os.WriteFile(mdPath, []byte(strings.Join(paras, "\n\n")), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -341,7 +378,7 @@ func TestTranslateCLISpeculativePDFBatched8B(t *testing.T) {
 		if draft != "" {
 			args = append(args, "--draft-model", draft)
 		}
-		args = append(args, pdfPath)
+		args = append(args, mdPath)
 		opts, err := parseArgs(args)
 		if err != nil {
 			t.Fatal(err)
@@ -362,7 +399,7 @@ func TestTranslateCLISpeculativePDFBatched8B(t *testing.T) {
 	baseOut, baseMS := runOne("", "base")
 	specOut, specMS := runOne("0.8b", "spec")
 	if !bytes.Equal(specOut, baseOut) {
-		t.Fatalf("8b batched speculative PDF mismatch (spec=%dB base=%dB)", len(specOut), len(baseOut))
+		t.Fatalf("8b batched speculative Markdown mismatch (spec=%dB base=%dB)", len(specOut), len(baseOut))
 	}
-	t.Logf("[CLI_SPEC_PDF_8B] base_wall_ms=%.2f spec_wall_ms=%.2f speedup=%.2fx (includes model load)", baseMS, specMS, baseMS/specMS)
+	t.Logf("[CLI_SPEC_MD_8B] base_wall_ms=%.2f spec_wall_ms=%.2f speedup=%.2fx (includes model load)", baseMS, specMS, baseMS/specMS)
 }
