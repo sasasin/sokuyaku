@@ -93,83 +93,47 @@ func BuildEmbedLookupQ4KBatch() []uint32 {
 	return kb.EndMain()
 }
 
-type normRowArgs struct {
-	xF32, base, n, eps, tid uint32
-}
-
-func emitWGInvRMSOffset(kb *KernelBuilder, sm normSMEM, a normRowArgs) uint32 {
-	c256 := kb.M.ConstantU32(kb.TU32, 256)
-	sumSq := kb.DeclareLocal(kb.TF32)
-	kb.StoreLocal(sumSq, kb.CF0)
-	kb.ForU32DontUnroll(a.tid, a.n, c256, func(i uint32) {
-		v := kb.LoadF32(a.xF32, kb.IAdd(a.base, i))
-		kb.StoreLocal(sumSq, kb.FMA(v, v, kb.LoadLocal(kb.TF32, sumSq)))
-	})
-	wSum := kb.SubgroupFAdd(kb.LoadLocal(kb.TF32, sumSq))
-	wave := kb.Shr(a.tid, kb.C5)
-	lane := kb.SubLane()
-	kb.If(kb.IEq(lane, kb.C0), func() {
-		kb.StoreSharedF32(sm.smem, sm.ptrElem, wave, wSum)
-	})
-	kb.WorkgroupBarrier()
-	kb.If(kb.IEq(wave, kb.C0), func() {
-		v := kb.Select(kb.TF32, kb.ULt(lane, kb.C8), kb.LoadSharedF32(sm.smem, sm.ptrElem, kb.UMin(lane, kb.C7)), kb.CF0)
-		tot := kb.SubgroupFAdd(v)
-		kb.If(kb.IEq(lane, kb.C0), func() {
-			mean := kb.FDiv(tot, kb.U32ToF32(a.n))
-			inv := kb.FDiv(kb.CF1, kb.Sqrt(kb.FAdd(mean, a.eps)))
-			kb.StoreSharedF32(sm.smem, sm.ptrElem, kb.C0, inv)
-		})
-	})
-	kb.WorkgroupBarrier()
-	return kb.LoadSharedF32(sm.smem, sm.ptrElem, kb.C0)
-}
-
-// BuildRMSNormBatch computes RMSNorm across gy = Batch rows of length N.
+// BuildRMSNormBatch computes RMSNorm across gy = Batch rows of length N using vec4 loads and LDS caching.
 // Dispatch: gx = 1, gy = Batch, gz = 1, local_size_x = 256.
 func BuildRMSNormBatch() []uint32 {
 	types := []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeF32}
 	offsets := []uint32{0, 8, 16, 24, 28}
 	kb := NewKernelBuilder(256, types, offsets, true)
 	smem, ptrElem := kb.DeclareWorkgroupF32(8)
+	smemX, ptrX := kb.DeclareWorkgroupF32(normCacheMaxF32)
 	kb.BeginMain(256)
 
-	xF32 := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(0, kb.TU64))
-	wF32 := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(1, kb.TU64))
-	outF32 := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(2, kb.TU64))
 	n := kb.LoadPC(3, kb.TU32)
-	eps := kb.LoadPC(4, kb.TF32)
-	tid := kb.LocalIdx()
-	base := kb.IMul(kb.WGIdY(), n)
-	c256 := kb.M.ConstantU32(kb.TU32, 256)
-
-	inv := emitWGInvRMSOffset(kb, normSMEM{smem, ptrElem}, normRowArgs{xF32: xF32, base: base, n: n, eps: eps, tid: tid})
-	kb.ForU32DontUnroll(tid, n, c256, func(i uint32) {
-		idx := kb.IAdd(base, i)
-		xv := kb.LoadF32(xF32, idx)
-		wv := kb.LoadF32(wF32, i)
-		kb.StoreF32(outF32, idx, kb.FMul(kb.FMul(xv, inv), wv))
+	emitRMSNormVec4(kb, normSMEM{smem, ptrElem, smemX, ptrX}, rmsNormVec4Args{
+		xV4:    kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(0, kb.TU64)),
+		wV4:    kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(1, kb.TU64)),
+		outV4:  kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(2, kb.TU64)),
+		baseV4: kb.IMul(kb.WGIdY(), kb.Shr(n, kb.C2)),
+		n:      n,
+		eps:    kb.LoadPC(4, kb.TF32),
+		tid:    kb.LocalIdx(),
 	})
 	return kb.EndMain()
 }
 
-// BuildPostNormAddRMSNormBatch fuses res[b,i] += rmsnorm(x[b])[i]*wPost[i] with out[b,i] = rmsnorm(res[b])[i]*wNorm[i].
+// BuildPostNormAddRMSNormBatch fuses res[b] += rmsnorm(x[b])*wPost with out[b] = rmsnorm(res[b])*wNorm using vec4 loads and LDS caching.
 // Dispatch: gx = 1, gy = Batch, gz = 1, local_size_x = 256.
 func BuildPostNormAddRMSNormBatch() []uint32 {
 	types := []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeF32}
 	offsets := []uint32{0, 8, 16, 24, 32, 40, 44}
 	kb := NewKernelBuilder(256, types, offsets, true)
 	smem, ptrElem := kb.DeclareWorkgroupF32(8)
+	smemX, ptrX := kb.DeclareWorkgroupF32(normCacheMaxF32)
 	kb.BeginMain(256)
 
 	n := kb.LoadPC(5, kb.TU32)
-	emitPostNormAddRMSNorm(kb, normSMEM{smem, ptrElem}, fusedNormArgs{
-		resF32: kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(0, kb.TU64)),
-		xF32:   kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(1, kb.TU64)),
-		wPost:  kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(2, kb.TU64)),
-		wNorm:  kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(3, kb.TU64)),
-		outF32: kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(4, kb.TU64)),
-		base:   kb.IMul(kb.WGIdY(), n),
+	emitPostNormAddRMSNorm(kb, normSMEM{smem, ptrElem, smemX, ptrX}, fusedNormArgs{
+		resF32: kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(0, kb.TU64)),
+		xF32:   kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(1, kb.TU64)),
+		wPost:  kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(2, kb.TU64)),
+		wNorm:  kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(3, kb.TU64)),
+		outF32: kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(4, kb.TU64)),
+		baseV4: kb.IMul(kb.WGIdY(), kb.Shr(n, kb.C2)),
 		n:      n,
 		eps:    kb.LoadPC(6, kb.TF32),
 		tid:    kb.LocalIdx(),
@@ -240,7 +204,7 @@ func BuildQKNormRoPEKVBatch() []uint32 {
 }
 
 // BuildAttentionGQABatch computes GQA online-softmax attention across gy = Batch independent slots
-// using 8 Wave32 subgroups (Flash-Decoding) and coalesced vec4 loads.
+// using 8 Wave32 subgroups (Flash-Decoding) and 64-bit FP16 KV loads.
 // Dispatch: gx = NHead, gy = Batch, gz = 1, local_size_x = 256.
 func BuildAttentionGQABatch() []uint32 {
 	types := []uint32{
@@ -255,8 +219,8 @@ func BuildAttentionGQABatch() []uint32 {
 	kb.BeginMain(256)
 
 	qkv := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(0, kb.TU64))
-	kCacheU32 := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(1, kb.TU64))
-	vCacheU32 := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(2, kb.TU64))
+	kCacheU64 := kb.U64ToBuf(kb.PtrBufU64, kb.LoadPC(1, kb.TU64))
+	vCacheU64 := kb.U64ToBuf(kb.PtrBufU64, kb.LoadPC(2, kb.TU64))
 	outBuf := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(3, kb.TU64))
 	meta := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(4, kb.TU64))
 	nHead := kb.LoadPC(5, kb.TU32)
@@ -266,7 +230,6 @@ func BuildAttentionGQABatch() []uint32 {
 	slotStride := kb.LoadPC(9, kb.TU32)
 	attnScale := kb.LoadPC(10, kb.TF32)
 
-	c64 := kb.M.ConstantU32(kb.TU32, 64)
 	bi := kb.WGIdY()
 	h := kb.WGIdX()
 	lane := kb.SubLane()
@@ -278,24 +241,23 @@ func BuildAttentionGQABatch() []uint32 {
 	hk := kb.UDiv(h, kb.UDiv(nHead, nHeadKV))
 	qV4Dim := kb.IMul(nHead, kb.C32)
 	kvV4Dim := kb.IMul(nHeadKV, kb.C32)
-	kvU32Dim := kb.IMul(nHeadKV, c64)
 	qkvRowV4 := kb.IMul(bi, kb.IAdd(qV4Dim, kb.Shl(kvV4Dim, kb.C1)))
 	qV4Base := kb.IAdd(qkvRowV4, kb.IMul(h, kb.C32))
 	outV4Base := kb.IAdd(kb.IMul(bi, qV4Dim), kb.IMul(h, kb.C32))
-	hkU32Off := kb.IAdd(kb.IMul(slotIdx, slotStride), kb.IMul(hk, c64))
+	hkU64Off := kb.IAdd(kb.IMul(slotIdx, kb.Shr(slotStride, kb.C1)), kb.IMul(hk, kb.C32))
 
 	tEnd := kb.IAdd(pos, kb.C1)
 	useWin := kb.BinOp(OpLogicalAnd, kb.TBool, kb.UGt(kvWindow, kb.C0), kb.UGt(tEnd, kvWindow))
 	tStart := kb.Select(kb.TU32, useWin, kb.ISub(tEnd, kvWindow), kb.C0)
 
 	sm := attnSMEM{smM, pM, smL, pL, smO, pO}
-	emitAttnFlashDecodeLoop(kb, sm, attnCtx{
-		qkv: qkv, kCache: kCacheU32, vCache: vCacheU32, outBuf: outBuf,
+	emitAttnFlashDecodeLoopN(kb, sm, attnCtx{
+		qkv: qkv, kCache: kCacheU64, vCache: vCacheU64, outBuf: outBuf,
 		nHead: nHead, nHeadKV: nHeadKV, pos: pos, kvCap: kvCap,
 		tStart: tStart, attnScale: attnScale,
-	}, attnLoopRange{qV4Base: qV4Base, hkV4Off: hkU32Off, kvV4Dim: kvU32Dim, tEnd: tEnd})
+	}, attnLoopRange{qV4Base: qV4Base, hkV4Off: hkU64Off, kvV4Dim: kvV4Dim, tEnd: tEnd}, 8)
 	kb.If(kb.IEq(wave, kb.C0), func() {
-		emitAttnMergeWaves(kb, sm, outBuf, outV4Base, lane)
+		emitAttnMergeWavesN(kb, sm, outBuf, outV4Base, lane, 8)
 	})
 	return kb.EndMain()
 }
