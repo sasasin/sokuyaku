@@ -70,7 +70,7 @@ func LoadSpeculativeModel(targetOpts, draftOpts Options) (*SpeculativeEngine, er
 		targetOpts.MaxBatch = 1
 	}
 	if targetOpts.MaxVerify <= 1 {
-		targetOpts.MaxVerify = MaxBatchLimit
+		targetOpts.MaxVerify = maxFP32Batch
 	}
 	draftOpts.MaxBatch = 1
 	draftOpts.MaxVerify = 1

@@ -261,7 +261,7 @@ func loadSpeculativeFromOpts(opts cliOpts, enablePrefixCache bool) (*engine.Spec
 			GPUSpec:           opts.gpu,
 			MaxContext:        opts.maxCtx,
 			MaxBatch:          1,
-			MaxVerify:         engine.MaxBatchLimit,
+			MaxVerify:         engine.MaxVerifyLimit,
 			EnablePrefixCache: enablePrefixCache,
 		},
 		engine.Options{

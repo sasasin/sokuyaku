@@ -45,7 +45,7 @@ func runBenchPrefill(t *testing.T, eng *Engine, base []int32, length int) float6
 	return float64(length) * 1000.0 / ms
 }
 
-func runBenchB8(t *testing.T, eng *Engine, entries []benchEntry, maxToks int) (wallMS, aggDecodeTPS, avgTTFT, maxTTFT float64) {
+func runBenchBatch(t *testing.T, eng *Engine, entries []benchEntry, maxToks int) (wallMS, aggDecodeTPS, avgTTFT, maxTTFT float64) {
 	t.Helper()
 	sched := NewBatchScheduler(eng)
 	defer sched.Close()
@@ -71,7 +71,7 @@ func runBenchB8(t *testing.T, eng *Engine, entries []benchEntry, maxToks int) (w
 	var sumTTFT float64
 	for i, res := range results {
 		if errs[i] != nil {
-			t.Fatalf("B=8 [%s]: %v", entries[i].ID, errs[i])
+			t.Fatalf("B=%d [%s]: %v", len(entries), entries[i].ID, errs[i])
 		}
 		totalGen += len(res.Tokens)
 		sumTTFT += res.TTFTMS
@@ -144,11 +144,17 @@ func runModelBench(t *testing.T, size string, b8MaxToks int) {
 
 	b8Entries := make([]benchEntry, 8)
 	b8Uniform := make([]benchEntry, 8)
+	b16Entries := make([]benchEntry, 16)
+	b16Uniform := make([]benchEntry, 16)
 	for i := range 8 {
 		b8Entries[i] = benchEntry{ID: g.Entries[i].ID, TokenIDs: g.Entries[i].TokenIDs}
 		b8Uniform[i] = benchEntry{ID: longCase.ID, TokenIDs: longCase.TokenIDs}
 	}
-	b8Wall, b8AggTPS, b8AvgTTFT, b8MaxTTFT := runBenchB8(t, eng, b8Entries, b8MaxToks)
+	for i := range 16 {
+		b16Entries[i] = benchEntry{ID: g.Entries[i%8].ID, TokenIDs: g.Entries[i%8].TokenIDs}
+		b16Uniform[i] = benchEntry{ID: longCase.ID, TokenIDs: longCase.TokenIDs}
+	}
+	b8Wall, b8AggTPS, b8AvgTTFT, b8MaxTTFT := runBenchBatch(t, eng, b8Entries, b8MaxToks)
 	if gp := eng.GPUProfiler(); gp != nil {
 		gp.Reset()
 	}
@@ -156,19 +162,29 @@ func runModelBench(t *testing.T, size string, b8MaxToks int) {
 	if eng.GPUProfiler() != nil {
 		uniToks = min(16, uniToks)
 	}
-	b8UniWall, b8UniTPS, _, _ := runBenchB8(t, eng, b8Uniform, uniToks)
+	b8UniWall, b8UniTPS, _, _ := runBenchBatch(t, eng, b8Uniform, uniToks)
 	if gp := eng.GPUProfiler(); gp != nil {
 		gp.SetWallMS(b8UniWall)
 		t.Logf("\n%s", gp.FormatSummary(size+" B=8 uniform", 16))
 	}
-
-	if size == "0.8b" {
-		t.Logf("[BENCH_RESULT] load_ms=%.2f prefill_tps=%.2f prefill_512_tps=%.2f prefill_2048_tps=%.2f prefill_4096_tps=%.2f decode_tps_b1=%.2f ttft_ms=%.2f b8_wall_ms=%.2f b8_agg_decode_tps=%.2f b8_uniform_decode_tps=%.2f b8_avg_ttft_ms=%.2f b8_max_ttft_ms=%.2f",
-			loadMS, prefillTPS, prefill512TPS, prefill2048TPS, prefill4096TPS, decodeTPS, res.TTFTMS, b8Wall, b8AggTPS, b8UniTPS, b8AvgTTFT, b8MaxTTFT)
-	} else {
-		t.Logf("[BENCH_%s] load_ms=%.2f prefill_tps=%.2f prefill_512_tps=%.2f prefill_2048_tps=%.2f prefill_4096_tps=%.2f decode_tps_b1=%.2f ttft_ms=%.2f b8_wall_ms=%.2f b8_agg_decode_tps=%.2f b8_uniform_decode_tps=%.2f b8_avg_ttft_ms=%.2f b8_max_ttft_ms=%.2f",
-			strings.ToUpper(size), loadMS, prefillTPS, prefill512TPS, prefill2048TPS, prefill4096TPS, decodeTPS, res.TTFTMS, b8Wall, b8AggTPS, b8UniTPS, b8AvgTTFT, b8MaxTTFT)
+	b16Wall, b16AggTPS, b16AvgTTFT, _ := runBenchBatch(t, eng, b16Entries, b8MaxToks)
+	if gp := eng.GPUProfiler(); gp != nil {
+		gp.Reset()
 	}
+	b16UniWall, b16UniTPS, _, _ := runBenchBatch(t, eng, b16Uniform, uniToks)
+	if gp := eng.GPUProfiler(); gp != nil {
+		gp.SetWallMS(b16UniWall)
+		t.Logf("\n%s", gp.FormatSummary(size+" B=16 uniform", 16))
+	}
+
+	tag := "[BENCH_" + strings.ToUpper(size) + "]"
+	if size == "0.8b" {
+		tag = "[BENCH_RESULT]"
+	}
+	t.Logf("%s load_ms=%.2f prefill_tps=%.2f prefill_512_tps=%.2f prefill_2048_tps=%.2f prefill_4096_tps=%.2f decode_tps_b1=%.2f ttft_ms=%.2f b8_wall_ms=%.2f b8_agg_decode_tps=%.2f b8_uniform_decode_tps=%.2f b8_avg_ttft_ms=%.2f b8_max_ttft_ms=%.2f b16_wall_ms=%.2f b16_agg_decode_tps=%.2f b16_uniform_decode_tps=%.2f b16_avg_ttft_ms=%.2f",
+		tag, loadMS, prefillTPS, prefill512TPS, prefill2048TPS, prefill4096TPS, decodeTPS, res.TTFTMS,
+		b8Wall, b8AggTPS, b8UniTPS, b8AvgTTFT, b8MaxTTFT,
+		b16Wall, b16AggTPS, b16UniTPS, b16AvgTTFT)
 	t.Logf("load breakdown (%s): open=%.1fms tok=%.1fms pipe=%.1fms upload=%.1fms | gen=%d toks finish=%s",
 		size, lp.ModelOpenMS, lp.TokenizerBuildMS, lp.PipelineBuildMS, lp.WeightUploadMS, len(res.Tokens), res.FinishReason)
 }

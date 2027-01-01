@@ -312,7 +312,7 @@ func TestSpeculativeBackendHTTP08B(t *testing.T) {
 		t.Skipf("0.8b model not cached: %v", err)
 	}
 	se, err := engine.LoadSpeculativeModel(
-		engine.Options{ModelPath: modelPath, MaxContext: 2048, MaxBatch: 1, MaxVerify: engine.MaxBatchLimit},
+		engine.Options{ModelPath: modelPath, MaxContext: 2048, MaxBatch: 1, MaxVerify: engine.MaxVerifyLimit},
 		engine.Options{ModelPath: modelPath, MaxContext: 2048},
 	)
 	if err != nil {
