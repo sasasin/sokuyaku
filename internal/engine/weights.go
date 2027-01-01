@@ -7,6 +7,7 @@ import (
 
 	"github.com/sasasin/sokuyaku/internal/gguf"
 	"github.com/sasasin/sokuyaku/internal/oracle"
+	"github.com/sasasin/sokuyaku/internal/spirv"
 	"github.com/sasasin/sokuyaku/internal/vk"
 )
 
@@ -39,12 +40,29 @@ type gpuLayer struct {
 }
 
 type uploadItem struct {
-	name string
-	raw  []byte
-	off  uint64
-	typ  gguf.TensorType
-	rows uint32
-	cols uint32
+	name   string
+	raw    []byte
+	off    uint64
+	typ    gguf.TensorType
+	rows   uint32
+	cols   uint32
+	nsb    uint32
+	repack bool
+}
+
+func soaTensorSize(name string, typ gguf.TensorType, rows, cols uint32) (uint64, uint32, bool) {
+	if name == "token_embd.weight" || rows == 0 || cols == 0 || cols%256 != 0 {
+		return 0, 0, false
+	}
+	nsb := rows * (cols / 256)
+	switch typ {
+	case gguf.TypeQ4_K:
+		return align256(uint64(nsb)*128) + align256(uint64(nsb)*16), nsb, true
+	case gguf.TypeQ6_K:
+		return align256(uint64(nsb)*128) + align256(uint64(nsb)*64) + align256(uint64(nsb)*16) + align256(uint64(nsb)*2), nsb, true
+	default:
+		return 0, 0, false
+	}
 }
 
 func align256(n uint64) uint64 {
@@ -79,7 +97,7 @@ func f32SliceToBytes(s []float32) []byte {
 	return unsafe.Slice((*byte)(unsafe.Pointer(&s[0])), len(s)*4)
 }
 
-func buildAndUploadWeights(ctx *vk.Context, pool *vk.CommandPool, gf *gguf.File, cfg gguf.PLaMo3Config, maxCtx int) (*vk.Buffer, map[string]gpuTensor, ropeAddrs, int64, error) {
+func buildAndUploadWeights(ctx *vk.Context, pool *vk.CommandPool, pipes *Pipelines, gf *gguf.File, cfg gguf.PLaMo3Config, maxCtx int) (*vk.Buffer, map[string]gpuTensor, ropeAddrs, int64, error) {
 	names := collectModelTensorNames(cfg)
 	items := make([]uploadItem, 0, len(names)+4)
 	var total uint64
@@ -98,8 +116,13 @@ func buildAndUploadWeights(ctx *vk.Context, pool *vk.CommandPool, gf *gguf.File,
 		if len(ti.Dims) > 1 {
 			rows = uint32(ti.Dims[1])
 		}
-		items = append(items, uploadItem{name: name, raw: raw, off: total, typ: ti.Type, rows: rows, cols: cols})
-		total = align256(total + uint64(len(raw)))
+		sz := uint64(len(raw))
+		soaSz, nsb, doRepack := soaTensorSize(name, ti.Type, rows, cols)
+		if doRepack {
+			sz = soaSz
+		}
+		items = append(items, uploadItem{name: name, raw: raw, off: total, typ: ti.Type, rows: rows, cols: cols, nsb: nsb, repack: doRepack})
+		total = align256(total + sz)
 	}
 
 	ropeSWA := oracle.BuildRoPETable(cfg.KeyLength, maxCtx, cfg.RopeFreqBaseSWA, false, cfg)
@@ -115,7 +138,7 @@ func buildAndUploadWeights(ctx *vk.Context, pool *vk.CommandPool, gf *gguf.File,
 	fullCosOff := addRaw("_rope_full_cos", f32SliceToBytes(ropeFull.Cos))
 	fullSinOff := addRaw("_rope_full_sin", f32SliceToBytes(ropeFull.Sin))
 
-	arena, err := uploadItemsChunked(ctx, pool, items, total)
+	arena, err := uploadAndRepackItems(ctx, pool, pipes, items, total)
 	if err != nil {
 		return nil, nil, ropeAddrs{}, 0, err
 	}
@@ -137,7 +160,23 @@ type ropeAddrs struct {
 	fullCos, fullSin uint64
 }
 
-func uploadItemsChunked(ctx *vk.Context, pool *vk.CommandPool, items []uploadItem, total uint64) (*vk.Buffer, error) {
+type repackBatchJob struct {
+	srcOff uint64
+	dstOff uint64
+	nsb    uint32
+	typ    gguf.TensorType
+}
+
+type uploadCtx struct {
+	ctx     *vk.Context
+	cb      *vk.CommandBuffer
+	pipes   *Pipelines
+	staging *vk.Buffer
+	stgDst  []byte
+	devBuf  *vk.Buffer
+}
+
+func uploadAndRepackItems(ctx *vk.Context, pool *vk.CommandPool, pipes *Pipelines, items []uploadItem, total uint64) (*vk.Buffer, error) {
 	devBuf, err := ctx.CreateBuffer(total, vk.BufUsageStorage|vk.BufUsageBDA|vk.BufUsageTransferDst, vk.MemPropDeviceLocal, 0)
 	if err != nil {
 		return nil, fmt.Errorf("create weights VRAM buffer (%d bytes): %w", total, err)
@@ -156,17 +195,102 @@ func uploadItemsChunked(ctx *vk.Context, pool *vk.CommandPool, items []uploadIte
 		ctx.DestroyBuffer(devBuf)
 		return nil, err
 	}
-	dst := unsafe.Slice((*byte)(sp), stagingSize)
 	cb, err := ctx.AllocCommandBuffer(pool)
 	if err != nil {
 		ctx.DestroyBuffer(devBuf)
 		return nil, err
 	}
-	if err := copyItemsCoalesced(ctx, cb, staging, dst, devBuf, items); err != nil {
+	uc := &uploadCtx{ctx: ctx, cb: cb, pipes: pipes, staging: staging, stgDst: unsafe.Slice((*byte)(sp), stagingSize), devBuf: devBuf}
+
+	var direct, repack []uploadItem
+	var maxRaw, totalRaw uint64
+	for _, it := range items {
+		if it.repack {
+			repack = append(repack, it)
+			n := align256(uint64(len(it.raw)))
+			totalRaw += n
+			if n > maxRaw {
+				maxRaw = n
+			}
+		} else {
+			direct = append(direct, it)
+		}
+	}
+	if err := copyItemsCoalesced(ctx, cb, staging, uc.stgDst, devBuf, direct); err != nil {
+		ctx.DestroyBuffer(devBuf)
+		return nil, err
+	}
+	if err := uploadRepackBatched(uc, repack, maxRaw, totalRaw); err != nil {
 		ctx.DestroyBuffer(devBuf)
 		return nil, err
 	}
 	return devBuf, nil
+}
+
+func uploadRepackBatched(uc *uploadCtx, items []uploadItem, maxRaw, totalRaw uint64) error {
+	if len(items) == 0 {
+		return nil
+	}
+	tmpCap := min(totalRaw, max(maxRaw, uint64(128<<20)))
+	rawTmp, err := uc.ctx.CreateBuffer(tmpCap, vk.BufUsageStorage|vk.BufUsageBDA|vk.BufUsageTransferDst, vk.MemPropDeviceLocal, 0)
+	if err != nil {
+		return fmt.Errorf("create temp repack buffer (%d bytes): %w", tmpCap, err)
+	}
+	defer uc.ctx.DestroyBuffer(rawTmp)
+
+	var tmpItems []uploadItem
+	var jobs []repackBatchJob
+	var used uint64
+
+	flush := func() error {
+		if len(jobs) == 0 {
+			return nil
+		}
+		if err := copyItemsCoalesced(uc.ctx, uc.cb, uc.staging, uc.stgDst, rawTmp, tmpItems); err != nil {
+			return err
+		}
+		if err := dispatchRepackBatch(uc, rawTmp, jobs); err != nil {
+			return err
+		}
+		tmpItems = tmpItems[:0]
+		jobs = jobs[:0]
+		used = 0
+		return nil
+	}
+	for _, it := range items {
+		need := align256(uint64(len(it.raw)))
+		if used > 0 && used+need > tmpCap {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+		ti := it
+		ti.off = used
+		tmpItems = append(tmpItems, ti)
+		jobs = append(jobs, repackBatchJob{srcOff: used, dstOff: it.off, nsb: it.nsb, typ: it.typ})
+		used += need
+	}
+	return flush()
+}
+
+func dispatchRepackBatch(uc *uploadCtx, rawTmp *vk.Buffer, jobs []repackBatchJob) error {
+	if err := uc.ctx.BeginCmd(uc.cb, vk.CmdUsageOneTime); err != nil {
+		return err
+	}
+	for _, j := range jobs {
+		pc := spirv.RepackSoAPC{AddrSrc: rawTmp.BDA + j.srcOff, AddrDst: uc.devBuf.BDA + j.dstOff, NSB: j.nsb}
+		pipe := uc.pipes.repackQ4KSoA
+		if j.typ == gguf.TypeQ6_K {
+			pipe = uc.pipes.repackQ6KSoA
+		}
+		gx := (j.nsb + 3) / 4
+		uc.ctx.CmdBindDispatch(uc.cb, pipe, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), [3]uint32{gx, 1, 1})
+	}
+	uc.ctx.CmdBarrierAll(uc.cb)
+	if err := uc.ctx.EndCmd(uc.cb); err != nil {
+		return err
+	}
+	return uc.ctx.SubmitAndWait(0, uc.cb)
 }
 
 func flushStagingBatch(ctx *vk.Context, cb *vk.CommandBuffer, staging, devBuf *vk.Buffer, copies [][3]uint64) error {

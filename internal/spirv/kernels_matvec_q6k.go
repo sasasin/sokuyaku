@@ -17,52 +17,69 @@ func loadSignedI8FromU16(kb *KernelBuilder, u16Val, shift uint32) uint32 {
 	return kb.S32ToF32(kb.Select(kb.TU32, kb.UGe(b, c128), kb.ISub(b, c256), b))
 }
 
-type q6kXRegs struct {
-	x [2][4]uint32
+type q6kSoARowParams struct {
+	qlV4, qhV4 uint32
+	dsLo, dsHi uint32
 }
 
-func emitQ6KSubLaneWithX(kb *KernelBuilder, wU16, blkU16, lane uint32, xr q6kXRegs) uint32 {
-	c0F := kb.M.ConstantU32(kb.TU32, 0x0F)
-	c15 := kb.M.ConstantU32(kb.TU32, 15)
-	c32 := kb.M.ConstantU32(kb.TU32, 32)
-	c64 := kb.M.ConstantU32(kb.TU32, 64)
-	c96 := kb.M.ConstantU32(kb.TU32, 96)
-	c104 := kb.M.ConstantU32(kb.TU32, 104)
+type q6kSoALaneInfo struct {
+	lane8, h, sub, q, scShift, qhShiftLo, qhShiftHi uint32
+}
 
-	half := kb.Shr(lane, kb.C4)
-	q := kb.BitAnd(lane, c15)
-	is := kb.Shr(q, kb.C3)
-
-	d := kb.UnpackFP16Low(kb.LoadU16AsU32(wU16, kb.IAdd(blkU16, c104)))
-	ql0 := kb.LoadU16AsU32(wU16, kb.IAdd(blkU16, kb.IAdd(kb.Shl(half, kb.C5), q)))
-	ql1 := kb.LoadU16AsU32(wU16, kb.IAdd(blkU16, kb.IAdd(kb.IAdd(kb.Shl(half, kb.C5), kb.C16), q)))
-	qh := kb.LoadU16AsU32(wU16, kb.IAdd(blkU16, kb.IAdd(c64, kb.IAdd(kb.Shl(half, kb.C4), q))))
-
-	scBase := kb.IAdd(blkU16, kb.IAdd(c96, kb.Shl(half, kb.C2)))
-	scShift := kb.Shl(is, kb.C3)
-	s0 := loadSignedI8FromU16(kb, kb.LoadU16AsU32(wU16, scBase), scShift)
-	s1 := loadSignedI8FromU16(kb, kb.LoadU16AsU32(wU16, kb.IAdd(scBase, kb.C1)), scShift)
-	s2 := loadSignedI8FromU16(kb, kb.LoadU16AsU32(wU16, kb.IAdd(scBase, kb.C2)), scShift)
-	s3 := loadSignedI8FromU16(kb, kb.LoadU16AsU32(wU16, kb.IAdd(scBase, kb.C3)), scShift)
-
-	blkSum := kb.CF0
-	for k := range uint32(2) {
-		bSh := kb.M.ConstantU32(kb.TU32, k*8)
-		ql0b, ql1b, qhb := kb.Shr(ql0, bSh), kb.Shr(ql1, bSh), kb.Shr(qh, bSh)
-		q0 := kb.S32ToF32(kb.ISub(kb.BitOr(kb.BitAnd(ql0b, c0F), kb.Shl(kb.BitAnd(qhb, kb.C3), kb.C4)), c32))
-		q1 := kb.S32ToF32(kb.ISub(kb.BitOr(kb.BitAnd(ql1b, c0F), kb.Shl(kb.BitAnd(kb.Shr(qhb, kb.C2), kb.C3), kb.C4)), c32))
-		q2 := kb.S32ToF32(kb.ISub(kb.BitOr(kb.BitAnd(kb.Shr(ql0b, kb.C4), c0F), kb.Shl(kb.BitAnd(kb.Shr(qhb, kb.C4), kb.C3), kb.C4)), c32))
-		q3 := kb.S32ToF32(kb.ISub(kb.BitOr(kb.BitAnd(kb.Shr(ql1b, kb.C4), c0F), kb.Shl(kb.BitAnd(kb.Shr(qhb, kb.C6), kb.C3), kb.C4)), c32))
-		blkSum = kb.FMA(kb.FMul(s0, q0), xr.x[k][0], blkSum)
-		blkSum = kb.FMA(kb.FMul(s1, q1), xr.x[k][1], blkSum)
-		blkSum = kb.FMA(kb.FMul(s2, q2), xr.x[k][2], blkSum)
-		blkSum = kb.FMA(kb.FMul(s3, q3), xr.x[k][3], blkSum)
+func decodeQ6KSoALane(kb *KernelBuilder, lane uint32) q6kSoALaneInfo {
+	lane8 := kb.BitAnd(lane, kb.C7)
+	h := kb.Shr(lane8, kb.C2)
+	sub := kb.BitAnd(kb.Shr(lane8, kb.C1), kb.C1)
+	q := kb.BitAnd(lane8, kb.C1)
+	scShift := kb.IAdd(kb.Shl(sub, kb.C4), kb.Shl(q, kb.C3))
+	qhShiftLo := kb.Shl(sub, kb.C1)
+	qhShiftHi := kb.IAdd(kb.C4, qhShiftLo)
+	return q6kSoALaneInfo{
+		lane8: lane8, h: h, sub: sub, q: q,
+		scShift: scShift, qhShiftLo: qhShiftLo, qhShiftHi: qhShiftHi,
 	}
-	return kb.FMul(d, blkSum)
 }
 
-// BuildMatVecQ6K computes y[row] = dot(W[row], x) for Q6_K weight matrix W [Rows, Cols].
-// Uses 2 rows per Wave32 (8 rows/WG), aligned u16 loads covering both halves, and shared x loads.
+func loadQ6KSoARow(kb *KernelBuilder, bufs q6kSoABufs, rowBlkBase, bSafe, bOk uint32, li q6kSoALaneInfo) q6kSoARowParams {
+	blk := kb.IAdd(rowBlkBase, bSafe)
+	ql := kb.LoadVec4U32NT(bufs.qlV4, kb.IAdd(kb.Shl(blk, kb.C3), li.lane8))
+	qh := kb.LoadVec4U32NT(bufs.qhV4, kb.IAdd(kb.Shl(blk, kb.C2), kb.IAdd(kb.Shl(li.h, kb.C1), li.q)))
+	sc := kb.LoadVec4U32NT(bufs.scV4, blk)
+	isH0 := kb.IEq(li.h, kb.C0)
+	scLoW := kb.Select(kb.TU32, isH0, kb.Extract(kb.TU32, sc, 0), kb.Extract(kb.TU32, sc, 2))
+	scHiW := kb.Select(kb.TU32, isH0, kb.Extract(kb.TU32, sc, 1), kb.Extract(kb.TU32, sc, 3))
+	sLo := loadSignedI8FromU16(kb, scLoW, li.scShift)
+	sHi := loadSignedI8FromU16(kb, scHiW, li.scShift)
+	dRaw := kb.UnpackFP16Low(kb.LoadU16AsU32(bufs.dU16, blk))
+	d := kb.Select(kb.TF32, bOk, dRaw, kb.CF0)
+	return q6kSoARowParams{
+		qlV4: ql, qhV4: qh,
+		dsLo: kb.FMul(d, sLo), dsHi: kb.FMul(d, sHi),
+	}
+}
+
+type q6kSoADotCtx struct {
+	li       q6kSoALaneInfo
+	shifts   []uint32
+	c0F, c32 uint32
+}
+
+func dotQ6KSoAWord(kb *KernelBuilder, ctx q6kSoADotCtx, p q6kSoARowParams, wIdx uint32, xv [2]uint32, sum uint32) uint32 {
+	qlW := kb.Extract(kb.TU32, p.qlV4, wIdx)
+	qhW := kb.Extract(kb.TU32, p.qhV4, wIdx)
+	for k := range uint32(4) {
+		qlB := kb.Shr(qlW, ctx.shifts[k])
+		qhB := kb.Shr(qhW, ctx.shifts[k])
+		qLo := kb.S32ToF32(kb.ISub(kb.BitOr(kb.BitAnd(qlB, ctx.c0F), kb.Shl(kb.BitAnd(kb.Shr(qhB, ctx.li.qhShiftLo), kb.C3), kb.C4)), ctx.c32))
+		qHi := kb.S32ToF32(kb.ISub(kb.BitOr(kb.BitAnd(kb.Shr(qlB, kb.C4), ctx.c0F), kb.Shl(kb.BitAnd(kb.Shr(qhB, ctx.li.qhShiftHi), kb.C3), kb.C4)), ctx.c32))
+		sum = kb.FMA(kb.FMul(p.dsLo, qLo), kb.Extract(kb.TF32, xv[0], k), sum)
+		sum = kb.FMA(kb.FMul(p.dsHi, qHi), kb.Extract(kb.TF32, xv[1], k), sum)
+	}
+	return sum
+}
+
+// BuildMatVecQ6K computes y[row] = dot(W[row], x) for SoA Q6_K weight matrix W [Rows, Cols].
+// Uses 2 rows per Wave32 (8 rows/WG), 8 lanes/block (4 blocks/wave), 128-bit LoadVec4U32NT, and shared x loads.
 // Dispatch: gx = (Rows+7)/8, gy = 1, gz = 1, local_size_x = 128.
 func BuildMatVecQ6K() []uint32 {
 	types := []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32}
@@ -70,54 +87,61 @@ func BuildMatVecQ6K() []uint32 {
 	kb := NewKernelBuilder(128, types, offsets, true)
 	kb.BeginMain(128)
 
-	wU16 := kb.U64ToBuf(kb.PtrBufU16, kb.LoadPC(0, kb.TU64))
-	xF32 := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(1, kb.TU64))
+	wAddr := kb.LoadPC(0, kb.TU64)
+	xV4 := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(1, kb.TU64))
 	yF32 := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(2, kb.TU64))
 	rows := kb.LoadPC(3, kb.TU32)
 	cols := kb.LoadPC(4, kb.TU32)
+
+	nBlocks := kb.Shr(cols, kb.C8)
+	bufs := emitQ6KSoABufs(kb, wAddr, kb.IMul(rows, nBlocks))
 
 	wave := kb.Shr(kb.LocalIdx(), kb.C5)
 	lane := kb.SubLane()
 	row0 := kb.IAdd(kb.Shl(kb.WGIdX(), kb.C3), kb.Shl(wave, kb.C1))
 
 	kb.If(kb.ULt(row0, rows), func() {
-		c15 := kb.M.ConstantU32(kb.TU32, 15)
+		c0F := kb.M.ConstantU32(kb.TU32, 0x0F)
+		c24 := kb.M.ConstantU32(kb.TU32, 24)
 		c32 := kb.M.ConstantU32(kb.TU32, 32)
-		c64 := kb.M.ConstantU32(kb.TU32, 64)
-		c96 := kb.M.ConstantU32(kb.TU32, 96)
-		c105 := kb.M.ConstantU32(kb.TU32, 105)
-		c128 := kb.M.ConstantU32(kb.TU32, 128)
-		c256 := kb.M.ConstantU32(kb.TU32, 256)
+		c6 := kb.M.ConstantU32(kb.TU32, 6)
+		shifts := []uint32{kb.C0, kb.C8, kb.C16, c24}
 
-		half := kb.Shr(lane, kb.C4)
-		q := kb.BitAnd(lane, c15)
-		xLaneOff := kb.IAdd(kb.IMul(half, c128), kb.Shl(q, kb.C1))
+		bLane := kb.Shr(lane, kb.C3)
+		li := decodeQ6KSoALane(kb, lane)
+		xOff := kb.IAdd(kb.Shl(li.h, kb.C5), kb.IAdd(kb.Shl(li.sub, kb.C3), kb.Shl(li.q, kb.C2)))
 
-		nBlocks := kb.Shr(cols, kb.C8)
-		rowStride := kb.IMul(nBlocks, c105)
 		row1 := kb.IAdd(row0, kb.C1)
 		hasRow1 := kb.ULt(row1, rows)
-		r0U16 := kb.IMul(row0, rowStride)
-		r1U16 := kb.IMul(kb.Select(kb.TU32, hasRow1, row1, row0), rowStride)
+		r0Blk := kb.IMul(row0, nBlocks)
+		r1Blk := kb.IMul(kb.Select(kb.TU32, hasRow1, row1, row0), nBlocks)
 
 		acc0 := kb.DeclareLocal(kb.TF32)
 		acc1 := kb.DeclareLocal(kb.TF32)
 		kb.StoreLocal(acc0, kb.CF0)
 		kb.StoreLocal(acc1, kb.CF0)
 
-		kb.ForU32DontUnroll(kb.C0, nBlocks, kb.C1, func(b uint32) {
-			bOff := kb.IMul(b, c105)
-			xBase := kb.IAdd(kb.IMul(b, c256), xLaneOff)
-			var xr q6kXRegs
-			for k := range uint32(2) {
-				xk := kb.IAdd(xBase, kb.M.ConstantU32(kb.TU32, k))
-				xr.x[k][0] = kb.LoadF32(xF32, xk)
-				xr.x[k][1] = kb.LoadF32(xF32, kb.IAdd(xk, c32))
-				xr.x[k][2] = kb.LoadF32(xF32, kb.IAdd(xk, c64))
-				xr.x[k][3] = kb.LoadF32(xF32, kb.IAdd(xk, c96))
+		dctx := q6kSoADotCtx{li: li, shifts: shifts, c0F: c0F, c32: c32}
+		kb.ForU32DontUnroll(kb.C0, nBlocks, kb.C4, func(b0 uint32) {
+			b := kb.IAdd(b0, bLane)
+			bOk := kb.ULt(b, nBlocks)
+			bSafe := kb.Select(kb.TU32, bOk, b, kb.C0)
+			p0 := loadQ6KSoARow(kb, bufs, r0Blk, bSafe, bOk, li)
+			p1 := loadQ6KSoARow(kb, bufs, r1Blk, bSafe, bOk, li)
+			xBase := kb.IAdd(kb.Shl(bSafe, c6), xOff)
+			s0 := kb.LoadLocal(kb.TF32, acc0)
+			s1 := kb.LoadLocal(kb.TF32, acc1)
+			for w := range uint32(4) {
+				cw := kb.M.ConstantU32(kb.TU32, w)
+				xv := [2]uint32{
+					kb.LoadVec4F32(xV4, kb.IAdd(xBase, cw)),
+					kb.LoadVec4F32(xV4, kb.IAdd(kb.IAdd(xBase, kb.C16), cw)),
+				}
+				s0 = dotQ6KSoAWord(kb, dctx, p0, w, xv, s0)
+				s1 = dotQ6KSoAWord(kb, dctx, p1, w, xv, s1)
 			}
-			kb.StoreLocal(acc0, kb.FAdd(kb.LoadLocal(kb.TF32, acc0), emitQ6KSubLaneWithX(kb, wU16, kb.IAdd(r0U16, bOff), lane, xr)))
-			kb.StoreLocal(acc1, kb.FAdd(kb.LoadLocal(kb.TF32, acc1), emitQ6KSubLaneWithX(kb, wU16, kb.IAdd(r1U16, bOff), lane, xr)))
+			kb.StoreLocal(acc0, s0)
+			kb.StoreLocal(acc1, s1)
 		})
 		sum0 := kb.SubgroupFAdd(kb.LoadLocal(kb.TF32, acc0))
 		sum1 := kb.SubgroupFAdd(kb.LoadLocal(kb.TF32, acc1))

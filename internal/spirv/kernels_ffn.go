@@ -39,8 +39,8 @@ func BuildSwiGLU() []uint32 {
 	return kb.EndMain()
 }
 
-// BuildGateUpSwiGLUQ4K computes out[r] = silu(dot(W[r], x)) * dot(W[r + DFF], x) for Q4_K weight matrix W [2*DFF, Cols].
-// Reads x once per superblock across both gate and up rows, eliminating ffnGU traffic and the separate SwiGLU dispatch.
+// BuildGateUpSwiGLUQ4K computes out[r] = silu(dot(W[r], x)) * dot(W[r + DFF], x) for SoA Q4_K weight matrix W [2*DFF, Cols].
+// Uses 8 lanes/block (4 blocks/wave) with 128-bit LoadVec4U32NT and shared x loads across gate and up rows.
 // Dispatch: gx = (DFF+3)/4, gy = 1, gz = 1, local_size_x = 128.
 func BuildGateUpSwiGLUQ4K() []uint32 {
 	types := []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32}
@@ -48,48 +48,23 @@ func BuildGateUpSwiGLUQ4K() []uint32 {
 	kb := NewKernelBuilder(128, types, offsets, true)
 	kb.BeginMain(128)
 
-	wU32 := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(0, kb.TU64))
+	wAddr := kb.LoadPC(0, kb.TU64)
 	xV4 := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(1, kb.TU64))
 	outF32 := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(2, kb.TU64))
 	dFF := kb.LoadPC(3, kb.TU32)
 	cols := kb.LoadPC(4, kb.TU32)
+
+	nBlocks := kb.Shr(cols, kb.C8)
+	bufs := emitQ4KSoABufs(kb, wAddr, kb.IMul(kb.Shl(dFF, kb.C1), nBlocks))
 
 	wave := kb.Shr(kb.LocalIdx(), kb.C5)
 	lane := kb.SubLane()
 	row := kb.IAdd(kb.Shl(kb.WGIdX(), kb.C2), wave)
 
 	kb.If(kb.ULt(row, dFF), func() {
-		c36 := kb.M.ConstantU32(kb.TU32, 36)
-		c64 := kb.M.ConstantU32(kb.TU32, 64)
-		c0F := kb.M.ConstantU32(kb.TU32, 0x0F)
-		c24 := kb.M.ConstantU32(kb.TU32, 24)
-		shifts := []uint32{kb.C0, kb.C8, kb.C16, c24}
-
-		nBlocks := kb.Shr(cols, kb.C8)
-		rowStride := kb.IMul(nBlocks, c36)
-		gRowU32 := kb.IMul(row, rowStride)
-		uRowU32 := kb.IMul(kb.IAdd(row, dFF), rowStride)
-		g := kb.Shr(lane, kb.C3)
-		q := kb.BitAnd(lane, kb.C7)
-		xvOff := kb.IAdd(kb.Shl(g, kb.C4), q)
-
-		accG := kb.DeclareLocal(kb.TF32)
-		accU := kb.DeclareLocal(kb.TF32)
-		kb.StoreLocal(accG, kb.CF0)
-		kb.StoreLocal(accU, kb.CF0)
-
-		kb.ForU32DontUnroll(kb.C0, nBlocks, kb.C1, func(b uint32) {
-			bOff := kb.IMul(b, c36)
-			xBase := kb.IAdd(kb.IMul(b, c64), xvOff)
-			xv0 := kb.LoadVec4F32(xV4, xBase)
-			xv1 := kb.LoadVec4F32(xV4, kb.IAdd(xBase, kb.C8))
-			sumG := q4kBlockDotX(kb, q4kRowBlock{wU32: wU32, blk: kb.IAdd(gRowU32, bOff), lane: lane, g: g, c0F: c0F, shifts: shifts}, xv0, xv1, kb.LoadLocal(kb.TF32, accG))
-			sumU := q4kBlockDotX(kb, q4kRowBlock{wU32: wU32, blk: kb.IAdd(uRowU32, bOff), lane: lane, g: g, c0F: c0F, shifts: shifts}, xv0, xv1, kb.LoadLocal(kb.TF32, accU))
-			kb.StoreLocal(accG, sumG)
-			kb.StoreLocal(accU, sumU)
-		})
-		gVal := kb.SubgroupFAdd(kb.LoadLocal(kb.TF32, accG))
-		uVal := kb.SubgroupFAdd(kb.LoadLocal(kb.TF32, accU))
+		gBlk := kb.IMul(row, nBlocks)
+		uBlk := kb.IMul(kb.IAdd(row, dFF), nBlocks)
+		gVal, uVal := emitQ4KSoA2RowDot(kb, bufs, q4kSoA2RowReq{xV4: xV4, r0Blk: gBlk, r1Blk: uBlk, nBlocks: nBlocks, lane: lane})
 		kb.If(kb.IEq(lane, kb.C0), func() {
 			silu := kb.FMul(gVal, kb.Sigmoid(gVal))
 			kb.StoreF32(outF32, row, kb.FMul(silu, uVal))

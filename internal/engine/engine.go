@@ -244,7 +244,7 @@ func LoadModel(opts Options) (*Engine, error) {
 
 	tUp := time.Now()
 	var tmap map[string]gpuTensor
-	e.weights, tmap, e.rope, e.loadProf.ModelBytes, err = buildAndUploadWeights(e.ctx, e.pool, gf, e.Config, e.MaxCtx)
+	e.weights, tmap, e.rope, e.loadProf.ModelBytes, err = buildAndUploadWeights(e.ctx, e.pool, e.pipes, gf, e.Config, e.MaxCtx)
 	if err != nil {
 		e.Close()
 		return nil, err
