@@ -33,11 +33,13 @@ type coopMat64Ctx struct {
 }
 
 const (
-	cmTileM   = 64
-	cmTileN   = 64
-	cmTileK   = 64
-	cmStrideU = 36 // 32 u32 (64 fp16) + 4 u32 (8 fp16) pad to eliminate power-of-2 LDS bank conflicts
-	cmLocal   = 128
+	cmTileM        = 64
+	cmTileN        = 64
+	cmTileK        = 64
+	cmStrideU      = 36 // 32 u32 (64 fp16) + 4 u32 (8 fp16) pad to eliminate power-of-2 LDS bank conflicts
+	cm64K32        = 32
+	cm64K32StrideU = 20 // 16 u32 (32 fp16) + 4 u32 (8 fp16) pad (bank-conflict free, LDS <= 13,568 B -> W/SM=8)
+	cmLocal        = 128
 )
 
 func newCoopMat64Ctx(tileM, hdrStride, cSlots uint32) *coopMat64Ctx {
@@ -71,6 +73,37 @@ func newCoopMat64Ctx(tileM, hdrStride, cSlots uint32) *coopMat64Ctx {
 	}
 }
 
+func newCoopMat64K32Ctx(hdrStride uint32) *coopMat64Ctx {
+	types := []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32}
+	offsets := []uint32{0, 8, 16, 24, 28, 32, 36}
+	kb := NewKernelBuilder(cmLocal, types, offsets, true)
+	kb.M.Capability(CapFloat16)
+	kb.M.Capability(CapCooperativeMatrixKHR)
+	kb.M.Extension("SPV_KHR_cooperative_matrix")
+
+	tF16 := kb.M.TypeFloat(16)
+	cUseA := kb.M.ConstantU32(kb.TU32, CoopUseMatrixA)
+	cUseB := kb.M.ConstantU32(kb.TU32, CoopUseMatrixB)
+	cUseC := kb.M.ConstantU32(kb.TU32, CoopUseAccumulator)
+	cRowMajor := kb.M.ConstantU32(kb.TU32, CoopLayoutRowMajor)
+	cColMajor := kb.M.ConstantU32(kb.TU32, CoopLayoutColMajor)
+	tMatA := kb.M.TypeCoopMatrix(tF16, kb.CScopeSub, kb.C16, kb.C16, cUseA)
+	tMatB := kb.M.TypeCoopMatrix(tF16, kb.CScopeSub, kb.C16, kb.C16, cUseB)
+	tMatC := kb.M.TypeCoopMatrix(kb.TF32, kb.CScopeSub, kb.C16, kb.C16, cUseC)
+
+	smemX, ptrSX := kb.DeclareWorkgroupU32(cmTileM * cm64K32StrideU)
+	smemW, ptrSW := kb.DeclareWorkgroupU32(cmTileN * cm64K32StrideU)
+	smemC, ptrSC := kb.DeclareWorkgroupF32(2 * 256)
+	smemHdr, ptrSH := kb.DeclareWorkgroupU32(cmTileN * hdrStride)
+
+	return &coopMat64Ctx{
+		kb: kb, tF16: tF16, tMatA: tMatA, tMatB: tMatB, tMatC: tMatC,
+		cNullC: kb.M.ConstantNull(tMatC), cRowMajor: cRowMajor, cColMajor: cColMajor,
+		smemX: smemX, ptrSX: ptrSX, smemW: smemW, ptrSW: ptrSW, smemC: smemC, ptrSC: ptrSC,
+		smemHdr: smemHdr, ptrSH: ptrSH, hdrStride: hdrStride,
+	}
+}
+
 func (c *coopMat64Ctx) initAccVars() [2][2]uint32 {
 	var acc [2][2]uint32
 	for ni := range 2 {
@@ -89,12 +122,12 @@ func (c *coopMat64Ctx) loadXTileVec4(xV4, kBase, cols, mBase, batchT uint32) {
 	colsV4 := kb.Shr(cols, kb.C2)
 	kV4 := kb.Shr(kBase, kb.C2)
 	c128 := kb.M.ConstantU32(kb.TU32, cmLocal)
-	c1024 := kb.M.ConstantU32(kb.TU32, cmTileM*(cmTileK/4))
-	cStride := kb.M.ConstantU32(kb.TU32, cmStrideU)
+	c512 := kb.M.ConstantU32(kb.TU32, cmTileM*(cm64K32/4))
+	cStride := kb.M.ConstantU32(kb.TU32, cm64K32StrideU)
 
-	kb.ForU32DontUnroll(lid, c1024, c128, func(i uint32) {
-		tOff := kb.Shr(i, kb.C4)
-		kv := kb.BitAnd(i, kb.M.ConstantU32(kb.TU32, 15))
+	kb.ForU32DontUnroll(lid, c512, c128, func(i uint32) {
+		tOff := kb.Shr(i, kb.C3)
+		kv := kb.BitAnd(i, kb.C7)
 		t := kb.IAdd(mBase, tOff)
 		dst := kb.IAdd(kb.IMul(tOff, cStride), kb.Shl(kv, kb.C1))
 		p0 := kb.DeclareLocal(kb.TU32)
@@ -113,7 +146,7 @@ func (c *coopMat64Ctx) loadXTileVec4(xV4, kBase, cols, mBase, batchT uint32) {
 
 func (c *coopMat64Ctx) emitWMMA2x2(vAcc [2][2]uint32, subRowOff, subTokOff uint32) {
 	kb := c.kb
-	cStride := kb.M.ConstantU32(kb.TU32, cmStrideU)
+	cStride := kb.M.ConstantU32(kb.TU32, cm64K32StrideU)
 
 	var acc [2][2]uint32
 	for ni := range 2 {
@@ -123,7 +156,7 @@ func (c *coopMat64Ctx) emitWMMA2x2(vAcc [2][2]uint32, subRowOff, subTokOff uint3
 			acc[ni][mi] = id
 		}
 	}
-	for ks := range uint32(cmTileK / 16) {
+	for ks := range uint32(cm64K32 / 16) {
 		kOffU := kb.M.ConstantU32(kb.TU32, ks*8)
 		var matA [2]uint32
 		for ni := range uint32(2) {
@@ -158,36 +191,56 @@ func (c *coopMat64Ctx) emitWMMA2x2(vAcc [2][2]uint32, subRowOff, subTokOff uint3
 	}
 }
 
-func (c *coopMat64Ctx) storeEpilogue2x2(yF32 uint32, vAcc [2][2]uint32, subRowBase, rows, subTokBase, batchT uint32) {
+type coopStore2x2Args struct {
+	yF32       uint32
+	vAcc       [2][2]uint32
+	subRowBase uint32
+	rows       uint32
+	subTokBase uint32
+	batchT     uint32
+}
+
+func (c *coopMat64Ctx) storeWaveTile2x2(a coopStore2x2Args, slot uint32) {
 	kb := c.kb
-	subID := kb.Shr(kb.LocalIdx(), kb.C5)
 	lane := kb.SubLane()
 	c256 := kb.M.ConstantU32(kb.TU32, 256)
 	c15 := kb.M.ConstantU32(kb.TU32, 15)
-	subCBase := kb.IMul(subID, c256)
+	subCBase := kb.IMul(slot, c256)
 	ptrC := kb.M.NewID()
 	kb.M.Op(OpAccessChain, c.ptrSC, ptrC, c.smemC, subCBase)
 
 	for ni := range uint32(2) {
-		rBase := kb.IAdd(subRowBase, kb.M.ConstantU32(kb.TU32, ni*16))
+		rBase := kb.IAdd(a.subRowBase, kb.M.ConstantU32(kb.TU32, ni*16))
 		for mi := range uint32(2) {
-			tBase := kb.IAdd(subTokBase, kb.M.ConstantU32(kb.TU32, mi*16))
+			tBase := kb.IAdd(a.subTokBase, kb.M.ConstantU32(kb.TU32, mi*16))
 			finalC := kb.M.NewID()
-			kb.M.Op(OpLoad, c.tMatC, finalC, vAcc[ni][mi])
+			kb.M.Op(OpLoad, c.tMatC, finalC, a.vAcc[ni][mi])
 			kb.M.Op(OpCooperativeMatrixStoreKHR, ptrC, finalC, c.cRowMajor, kb.C16)
 			kb.SubgroupBarrier()
 			for k := range uint32(8) {
 				idx := kb.IAdd(lane, kb.M.ConstantU32(kb.TU32, k*32))
 				row := kb.IAdd(rBase, kb.Shr(idx, kb.C4))
 				t := kb.IAdd(tBase, kb.BitAnd(idx, c15))
-				kb.If(kb.LogAnd(kb.ULt(row, rows), kb.ULt(t, batchT)), func() {
+				kb.If(kb.LogAnd(kb.ULt(row, a.rows), kb.ULt(t, a.batchT)), func() {
 					val := kb.LoadSharedF32(c.smemC, c.ptrSC, kb.IAdd(subCBase, idx))
-					kb.StoreF32(yF32, kb.IAdd(kb.IMul(t, rows), row), val)
+					kb.StoreF32(a.yF32, kb.IAdd(kb.IMul(t, a.rows), row), val)
 				})
 			}
 			kb.SubgroupBarrier()
 		}
 	}
+}
+
+func (c *coopMat64Ctx) storeEpilogue2x2(a coopStore2x2Args) {
+	kb := c.kb
+	subID := kb.Shr(kb.LocalIdx(), kb.C5)
+	kb.If(kb.ULt(subID, kb.C2), func() {
+		c.storeWaveTile2x2(a, subID)
+	})
+	kb.WorkgroupBarrier()
+	kb.If(kb.UGe(subID, kb.C2), func() {
+		c.storeWaveTile2x2(a, kb.ISub(subID, kb.C2))
+	})
 }
 
 func (c *coopMat64Ctx) loadQ4KBlockHeadersLDS(bufs q4kSoABufs, wgRowBase, rows, nBlocks, blkIdx uint32) {
@@ -333,12 +386,126 @@ func (c *coopMat64Ctx) loadQ6KTileW64SoA(a coopQ6KPartArgs) {
 	})
 }
 
+func (c *coopMat64Ctx) loadQ4KPartHoisted64(bufs q4kSoABufs, wgRowBase, rows, nBlocks, blkIdx, part uint32) coop128x128Q4Part {
+	kb := c.kb
+	lid := kb.LocalIdx()
+	rLocal := kb.Shr(lid, kb.C1)
+	half16 := kb.BitAnd(lid, kb.C1)
+	row := kb.IAdd(wgRowBase, rLocal)
+	rowOk := kb.ULt(row, rows)
+	rowSafe := kb.Select(kb.TU32, rowOk, row, kb.C0)
+	blk := kb.IAdd(kb.IMul(rowSafe, nBlocks), blkIdx)
+
+	hBase := kb.Shl(rLocal, kb.C2)
+	d, dm := unpackHalf2F32(kb, kb.LoadSharedU32(c.smemHdr, c.ptrSH, hBase))
+	s0 := kb.LoadSharedU32(c.smemHdr, c.ptrSH, kb.IAdd(hBase, kb.C1))
+	s1 := kb.LoadSharedU32(c.smemHdr, c.ptrSH, kb.IAdd(hBase, kb.C2))
+	s2 := kb.LoadSharedU32(c.smemHdr, c.ptrSH, kb.IAdd(hBase, kb.C3))
+	sc0, m0, sc1, m1 := decodeQ4KScaleMinWords(kb, s0, s1, s2, part)
+	qsV4 := kb.LoadVec4U32(bufs.qsV4, kb.IAdd(kb.Shl(blk, kb.C3), kb.IAdd(kb.Shl(part, kb.C1), half16)))
+	return coop128x128Q4Part{
+		d0: kb.FMul(d, sc0), min0: kb.FMul(dm, m0),
+		d1: kb.FMul(d, sc1), min1: kb.FMul(dm, m1),
+		qsV4: qsV4, rLocal: rLocal, half16: half16, rowOk: rowOk,
+	}
+}
+
+func (c *coopMat64Ctx) storeQ4KHalf64(p coop128x128Q4Part, hi bool) {
+	kb := c.kb
+	dSub, minSub := p.d0, p.min0
+	nibShift := kb.C0
+	if hi {
+		dSub, minSub = p.d1, p.min1
+		nibShift = kb.C4
+	}
+	cStride := kb.M.ConstantU32(kb.TU32, cm64K32StrideU)
+	c0F := kb.M.ConstantU32(kb.TU32, 0x0F)
+	shifts := []uint32{kb.C0, kb.C8, kb.C16, kb.M.ConstantU32(kb.TU32, 24)}
+	dstU := kb.IAdd(kb.IMul(p.rLocal, cStride), kb.Shl(p.half16, kb.C3))
+	kb.If(p.rowOk, func() {
+		for w := range uint32(4) {
+			qsW := kb.Extract(kb.TU32, p.qsV4, w)
+			var ws [4]uint32
+			for k := range uint32(4) {
+				bVal := kb.BitAnd(kb.Shr(kb.Shr(qsW, shifts[k]), nibShift), c0F)
+				ws[k] = kb.FSub(kb.FMul(dSub, kb.U32ToF32(bVal)), minSub)
+			}
+			wOff := kb.IAdd(dstU, kb.M.ConstantU32(kb.TU32, w*2))
+			kb.StoreSharedU32(c.smemW, c.ptrSW, wOff, kb.PackHalf2x16(ws[0], ws[1]))
+			kb.StoreSharedU32(c.smemW, c.ptrSW, kb.IAdd(wOff, kb.C1), kb.PackHalf2x16(ws[2], ws[3]))
+		}
+	})
+}
+
+func (c *coopMat64Ctx) loadQ6KPartHoisted64(bufs q6kSoABufs, wgRowBase, rows, nBlocks, blkIdx, part uint32) coop128x128Q6Part {
+	kb := c.kb
+	lid := kb.LocalIdx()
+	rLocal := kb.Shr(lid, kb.C1)
+	half16 := kb.BitAnd(lid, kb.C1)
+	row := kb.IAdd(wgRowBase, rLocal)
+	rowOk := kb.ULt(row, rows)
+	rowSafe := kb.Select(kb.TU32, rowOk, row, kb.C0)
+	blk := kb.IAdd(kb.IMul(rowSafe, nBlocks), blkIdx)
+
+	half := kb.Shr(part, kb.C1)
+	sub := kb.BitAnd(part, kb.C1)
+	hBase := kb.IMul(rLocal, kb.M.ConstantU32(kb.TU32, 5))
+	scW := kb.LoadSharedU32(c.smemHdr, c.ptrSH, kb.IAdd(hBase, part))
+	d := kb.UnpackFP16Low(kb.LoadSharedU32(c.smemHdr, c.ptrSH, kb.IAdd(hBase, kb.C4)))
+	scShift0 := kb.Shl(half16, kb.C3)
+	scShift1 := kb.IAdd(kb.C16, scShift0)
+	qhV4 := kb.LoadVec4U32(bufs.qhV4, kb.IAdd(kb.Shl(blk, kb.C2), kb.IAdd(kb.Shl(half, kb.C1), half16)))
+	nibShift := kb.Shl(sub, kb.C2)
+	return coop128x128Q6Part{
+		ds0:  kb.FMul(d, loadSignedI8FromU16(kb, scW, scShift0)),
+		ds1:  kb.FMul(d, loadSignedI8FromU16(kb, scW, scShift1)),
+		qhV4: qhV4, blk: blk, half: half,
+		rLocal: rLocal, half16: half16, rowOk: rowOk,
+		nibShift: nibShift, qhBase: nibShift,
+	}
+}
+
+func (c *coopMat64Ctx) storeQ6KHalf64(bufs q6kSoABufs, p coop128x128Q6Part, hi bool) {
+	kb := c.kb
+	ds := p.ds0
+	qhShift := p.qhBase
+	kHalf := kb.C0
+	if hi {
+		ds = p.ds1
+		qhShift = kb.IAdd(p.qhBase, kb.C2)
+		kHalf = kb.C1
+	}
+	cStride := kb.M.ConstantU32(kb.TU32, cm64K32StrideU)
+	c0F := kb.M.ConstantU32(kb.TU32, 0x0F)
+	c32 := kb.M.ConstantU32(kb.TU32, 32)
+	shifts := []uint32{kb.C0, kb.C8, kb.C16, kb.M.ConstantU32(kb.TU32, 24)}
+	qlIdx := kb.IAdd(kb.Shl(p.blk, kb.C3), kb.IAdd(kb.Shl(p.half, kb.C2), kb.IAdd(kb.Shl(kHalf, kb.C1), p.half16)))
+	dstU := kb.IAdd(kb.IMul(p.rLocal, cStride), kb.Shl(p.half16, kb.C3))
+	kb.If(p.rowOk, func() {
+		ql := kb.LoadVec4U32(bufs.qlV4, qlIdx)
+		for w := range uint32(4) {
+			qlW := kb.Extract(kb.TU32, ql, w)
+			qhW := kb.Extract(kb.TU32, p.qhV4, w)
+			var ws [4]uint32
+			for k := range uint32(4) {
+				bl := kb.Shr(qlW, shifts[k])
+				bh := kb.Shr(qhW, shifts[k])
+				q := kb.BitOr(kb.BitAnd(kb.Shr(bl, p.nibShift), c0F), kb.Shl(kb.BitAnd(kb.Shr(bh, qhShift), kb.C3), kb.C4))
+				ws[k] = kb.FMul(ds, kb.S32ToF32(kb.ISub(q, c32)))
+			}
+			wOff := kb.IAdd(dstU, kb.M.ConstantU32(kb.TU32, w*2))
+			kb.StoreSharedU32(c.smemW, c.ptrSW, wOff, kb.PackHalf2x16(ws[0], ws[1]))
+			kb.StoreSharedU32(c.smemW, c.ptrSW, kb.IAdd(wOff, kb.C1), kb.PackHalf2x16(ws[2], ws[3]))
+		}
+	})
+}
+
 func buildCoopMatMul64Packed(isQ6K bool) []uint32 {
 	hdrStride := uint32(4)
 	if isQ6K {
 		hdrStride = 5
 	}
-	c := newCoopMat64Ctx(cmTileM, hdrStride, 4)
+	c := newCoopMat64K32Ctx(hdrStride)
 	kb := c.kb
 	kb.BeginMain(cmLocal)
 
@@ -353,13 +520,14 @@ func buildCoopMatMul64Packed(isQ6K bool) []uint32 {
 	subID := kb.Shr(kb.LocalIdx(), kb.C5)
 	subM := kb.Shr(subID, kb.C1)
 	subN := kb.BitAnd(subID, kb.C1)
+	c32 := kb.M.ConstantU32(kb.TU32, cm64K32)
 	c64 := kb.M.ConstantU32(kb.TU32, 64)
 	c256 := kb.M.ConstantU32(kb.TU32, 256)
 
 	wgRowBase := kb.IMul(kb.WGIdX(), c64)
 	mBase := kb.IMul(kb.WGIdY(), c64)
-	subRowOff := kb.IMul(subN, kb.C32)
-	subTokOff := kb.IMul(subM, kb.C32)
+	subRowOff := kb.IMul(subN, c32)
+	subTokOff := kb.IMul(subM, c32)
 	nBlocks := kb.Shr(cols, kb.C8)
 	nsb := kb.IMul(rows, nBlocks)
 	var q4Bufs q4kSoABufs
@@ -379,18 +547,38 @@ func buildCoopMatMul64Packed(isQ6K bool) []uint32 {
 		}
 		kb.WorkgroupBarrier()
 		kb.ForU32DontUnroll(kb.C0, kb.C4, kb.C1, func(part uint32) {
-			c.loadXTileVec4(xV4, kb.IAdd(kBlk, kb.IMul(part, c64)), cols, mBase, batchT)
+			kPart := kb.IAdd(kBlk, kb.IMul(part, c64))
 			if isQ6K {
-				c.loadQ6KTileW64SoA(coopQ6KPartArgs{bufs: q6Bufs, wgRowBase: wgRowBase, rows: rows, nBlocks: nBlocks, blkIdx: blkIdx, part: part})
-			} else {
-				c.loadQ4KTileW64SoA(coopQ4KPartArgs{bufs: q4Bufs, wgRowBase: wgRowBase, rows: rows, nBlocks: nBlocks, blkIdx: blkIdx, part: part})
+				p := c.loadQ6KPartHoisted64(q6Bufs, wgRowBase, rows, nBlocks, blkIdx, part)
+				c.loadXTileVec4(xV4, kPart, cols, mBase, batchT)
+				c.storeQ6KHalf64(q6Bufs, p, false)
+				kb.WorkgroupBarrier()
+				c.emitWMMA2x2(vAcc, subRowOff, subTokOff)
+				kb.WorkgroupBarrier()
+				c.loadXTileVec4(xV4, kb.IAdd(kPart, c32), cols, mBase, batchT)
+				c.storeQ6KHalf64(q6Bufs, p, true)
+				kb.WorkgroupBarrier()
+				c.emitWMMA2x2(vAcc, subRowOff, subTokOff)
+				kb.WorkgroupBarrier()
+				return
 			}
+			p := c.loadQ4KPartHoisted64(q4Bufs, wgRowBase, rows, nBlocks, blkIdx, part)
+			c.loadXTileVec4(xV4, kPart, cols, mBase, batchT)
+			c.storeQ4KHalf64(p, false)
+			kb.WorkgroupBarrier()
+			c.emitWMMA2x2(vAcc, subRowOff, subTokOff)
+			kb.WorkgroupBarrier()
+			c.loadXTileVec4(xV4, kb.IAdd(kPart, c32), cols, mBase, batchT)
+			c.storeQ4KHalf64(p, true)
 			kb.WorkgroupBarrier()
 			c.emitWMMA2x2(vAcc, subRowOff, subTokOff)
 			kb.WorkgroupBarrier()
 		})
 	})
-	c.storeEpilogue2x2(yF32, vAcc, kb.IAdd(wgRowBase, subRowOff), rows, kb.IAdd(mBase, subTokOff), batchT)
+	c.storeEpilogue2x2(coopStore2x2Args{
+		yF32: yF32, vAcc: vAcc, subRowBase: kb.IAdd(wgRowBase, subRowOff),
+		rows: rows, subTokBase: kb.IAdd(mBase, subTokOff), batchT: batchT,
+	})
 	return kb.EndMain()
 }
 
