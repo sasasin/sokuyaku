@@ -104,3 +104,66 @@ func TestBatchSchedulerCancellation(t *testing.T) {
 		t.Fatalf("post-cancel generate failed: res=%v err=%v", res, err)
 	}
 }
+
+func TestBatchSchedulerGenerateAll(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU GenerateAll test in -short mode")
+	}
+	modelPath, err := modelpath.Resolve(modelpath.Options{Size: "0.8b"})
+	if err != nil {
+		t.Skipf("0.8b model not cached: %v", err)
+	}
+	eng, err := LoadModel(Options{ModelPath: modelPath, MaxContext: 4096, MaxBatch: MaxBatchLimit})
+	if err != nil {
+		t.Fatalf("LoadModel: %v", err)
+	}
+	defer eng.Close()
+
+	g := loadGolden08B(t)
+	cases := g.Entries[:8]
+	want := make([][]int32, len(cases))
+	for i, tc := range cases {
+		res, err := eng.Generate(context.Background(), GenerateRequest{PromptIDs: tc.TokenIDs, MaxTokens: 48})
+		if err != nil {
+			t.Fatalf("B=1 [%s]: %v", tc.ID, err)
+		}
+		want[i] = res.Tokens
+	}
+
+	sched := NewBatchScheduler(eng)
+	defer sched.Close()
+
+	reqs := make([]GenerateRequest, len(cases))
+	for i, tc := range cases {
+		reqs[i] = GenerateRequest{PromptIDs: tc.TokenIDs, MaxTokens: 48}
+	}
+	got, err := sched.GenerateAll(context.Background(), reqs)
+	if err != nil {
+		t.Fatalf("GenerateAll: %v", err)
+	}
+	if len(got) != len(cases) {
+		t.Fatalf("GenerateAll len = %d, want %d", len(got), len(cases))
+	}
+	for i, tc := range cases {
+		if !slices.Equal(got[i].Tokens, want[i]) {
+			t.Fatalf("GenerateAll [%s] mismatch vs B=1:\n  got =%v\n  want=%v", tc.ID, got[i].Tokens, want[i])
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cancelReqs := make([]GenerateRequest, 4)
+	for i := range cancelReqs {
+		cancelReqs[i] = GenerateRequest{
+			PromptIDs: g.Entries[i].TokenIDs,
+			MaxTokens: 32,
+			OnToken: func(_ int32) bool {
+				cancel()
+				return true
+			},
+		}
+	}
+	if _, err := sched.GenerateAll(ctx, cancelReqs); err == nil {
+		t.Fatal("expected cancellation error from GenerateAll")
+	}
+}

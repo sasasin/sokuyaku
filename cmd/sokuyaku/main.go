@@ -5,6 +5,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/sasasin/sokuyaku/internal/engine"
 )
 
 // version is optionally set at link time via -ldflags "-X main.version=v0.1.0".
@@ -26,6 +28,7 @@ type cliOpts struct {
 	input       string
 	output      string
 	maxTokens   int
+	maxBatch    int
 	showProfile bool
 	cpuProfile  string
 	memProfile  string
@@ -53,6 +56,7 @@ func printUsage() {
   --format FMT             出力形式: same（既定、PDF は markdown）| markdown
   -o, --output PATH        翻訳結果の出力先ファイルパス（省略時は標準出力）
   --max-tokens N           最大生成トークン数（既定: 2048）
+  --max-batch N            ドキュメント翻訳・serve の最大並列バッチ数: 1..8（既定: 8）
   --listen ADDR            serve の待受アドレス（既定: 127.0.0.1:8080）
   --ctx N                  最大コンテキスト長（既定: 16384）
   --profile                実行後にステージ別プロファイルを標準エラーへ出力する
@@ -73,6 +77,18 @@ func parsePositiveInt(flagName string, getVal func() (string, error)) (int, erro
 	n, err := strconv.Atoi(raw)
 	if err != nil || n <= 0 {
 		return 0, fmt.Errorf("不正な %s 値: %s", flagName, raw)
+	}
+	return n, nil
+}
+
+func parseBoundedInt(flagName string, minVal, maxVal int, getVal func() (string, error)) (int, error) {
+	raw, err := getVal()
+	if err != nil {
+		return 0, err
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < minVal || n > maxVal {
+		return 0, fmt.Errorf("不正な %s 値: %s（%d..%d の整数を指定してください）", flagName, raw, minVal, maxVal)
 	}
 	return n, nil
 }
@@ -104,6 +120,8 @@ func applyFlag(opts *cliOpts, name string, getVal func() (string, error)) error 
 		opts.output, err = getVal()
 	case "--max-tokens":
 		opts.maxTokens, err = parsePositiveInt("--max-tokens", getVal)
+	case "--max-batch":
+		opts.maxBatch, err = parseBoundedInt("--max-batch", 1, engine.MaxBatchLimit, getVal)
 	case "--profile":
 		opts.showProfile = true
 	case "--cpuprofile":
@@ -132,6 +150,7 @@ func parseArgs(args []string) (cliOpts, error) {
 		to:        "ja",
 		format:    "same",
 		maxTokens: 2048,
+		maxBatch:  engine.MaxBatchLimit,
 	}
 	for i := 0; i < len(args); i++ {
 		arg := args[i]

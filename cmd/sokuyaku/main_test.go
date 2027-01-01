@@ -46,6 +46,28 @@ func TestParseArgsAndRun(t *testing.T) {
 	if _, err := parseArgs([]string{"--max-tokens", "0"}); err == nil {
 		t.Fatal("expected error for --max-tokens 0")
 	}
+	if topts.maxBatch != 8 {
+		t.Fatalf("default maxBatch = %d, want 8", topts.maxBatch)
+	}
+	for _, tc := range []struct {
+		args []string
+		want int
+	}{
+		{[]string{"--max-batch", "1"}, 1},
+		{[]string{"--max-batch", "4"}, 4},
+		{[]string{"--max-batch", "8"}, 8},
+		{[]string{"--max-batch=4"}, 4},
+	} {
+		got, err := parseArgs(tc.args)
+		if err != nil || got.maxBatch != tc.want {
+			t.Fatalf("parseArgs(%v) = (%d, %v), want (%d, nil)", tc.args, got.maxBatch, err, tc.want)
+		}
+	}
+	for _, bad := range []string{"0", "-1", "9", "abc"} {
+		if _, err := parseArgs([]string{"--max-batch", bad}); err == nil {
+			t.Fatalf("expected error for --max-batch %s", bad)
+		}
+	}
 }
 
 func TestCLIStopFilter(t *testing.T) {

@@ -172,22 +172,10 @@ func translatePlainText(ctx context.Context, text string, fn TranslateFunc, prof
 // TranslateDocument converts src to Markdown, translates it while protecting code/images/inline code
 // (or paragraph-chunked plain text for FormatText), and renders the requested output format.
 func TranslateDocument(ctx context.Context, src *Source, outFormat string, fn TranslateFunc, prof *profile.DocConvProfile) (string, Format, error) {
-	outFmt, err := ResolveOutputFormat(src.Format, outFormat)
+	plan, err := PrepareDocument(src, outFormat, prof)
 	if err != nil {
 		return "", "", err
 	}
-	if src.Format == FormatText && outFmt == FormatText {
-		out, err := translatePlainText(ctx, string(src.Bytes), fn, prof)
-		return out, outFmt, err
-	}
-	md, err := ToMarkdown(src, prof)
-	if err != nil {
-		return "", "", err
-	}
-	trMD, err := TranslateMarkdown(ctx, md, fn, prof)
-	if err != nil {
-		return "", "", err
-	}
-	out, err := FromMarkdown(trMD, outFmt, prof)
-	return out, outFmt, err
+	out, err := plan.Translate(ctx, 1, fn, prof)
+	return out, plan.outFmt, err
 }

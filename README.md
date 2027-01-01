@@ -60,6 +60,7 @@ sokuyaku README.md -o README.ja.md
 sokuyaku https://example.com/article.html --format same -o article.ja.html
 sokuyaku https://example.com/article.html --format markdown -o article.ja.md
 sokuyaku paper.pdf -o paper.ja.md
+sokuyaku paper.pdf --max-batch 8 -o paper.ja.md
 
 # ステージ別プロファイル・pprof 出力
 echo "Hello world." | sokuyaku --profile --cpuprofile cpu.prof --memprofile mem.prof
@@ -98,6 +99,7 @@ sokuyaku --help
 - `--format`: 出力形式（`same` 既定・PDF 入力時は自動で `markdown` / `markdown`）
 - `-o`, `--output`: 翻訳結果の出力先ファイルパス（省略時は標準出力）
 - `--max-tokens`: 最大生成トークン数（既定: `2048`）
+- `--max-batch`: ドキュメント翻訳・`serve` の最大並列バッチ数（`1..8`、既定: `8`）
 - `--listen`: `serve` の待受アドレス（既定: `127.0.0.1:8080`）
 - `--ctx`: 最大コンテキスト長（既定: `16384`）
 - `--profile`: 実行後にステージ別プロファイルを標準エラーへ出力

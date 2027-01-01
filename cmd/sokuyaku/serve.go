@@ -38,7 +38,7 @@ func runServe(opts cliOpts) int {
 		ModelPath:         modelPath,
 		GPUSpec:           opts.gpu,
 		MaxContext:        opts.maxCtx,
-		MaxBatch:          engine.MaxBatchLimit,
+		MaxBatch:          opts.maxBatch,
 		EnablePrefixCache: true,
 	})
 	if err != nil {

@@ -369,16 +369,17 @@ func translateBlocks(ctx context.Context, parent ast.Node, src []byte, indent st
 	return strings.Join(parts, "\n\n"), nil
 }
 
-// TranslateMarkdown parses md with goldmark's AST, preserves code blocks, images, inline code,
-// and link destinations verbatim, splits oversized paragraphs into chunks, and translates prose via fn.
-func TranslateMarkdown(ctx context.Context, md string, fn TranslateFunc, prof *profile.DocConvProfile) (string, error) {
+func parseMarkdown(md string, prof *profile.DocConvProfile) ([]byte, ast.Node) {
 	src := []byte(md)
 	tParse := time.Now()
 	doc := goldmark.New().Parser().Parse(text.NewReader(src))
 	if prof != nil {
 		prof.ASTParseMS += float64(time.Since(tParse).Microseconds()) / 1000.0
 	}
+	return src, doc
+}
 
+func renderMarkdown(ctx context.Context, doc ast.Node, src []byte, fn TranslateFunc, prof *profile.DocConvProfile) (string, error) {
 	out, err := translateBlocks(ctx, doc, src, "", fn, prof)
 	if err != nil {
 		return "", err
@@ -392,4 +393,11 @@ func TranslateMarkdown(ctx context.Context, md string, fn TranslateFunc, prof *p
 		prof.OutputBytes += int64(len(out))
 	}
 	return out, nil
+}
+
+// TranslateMarkdown parses md with goldmark's AST, preserves code blocks, images, inline code,
+// and link destinations verbatim, splits oversized paragraphs into chunks, and translates prose via fn.
+func TranslateMarkdown(ctx context.Context, md string, fn TranslateFunc, prof *profile.DocConvProfile) (string, error) {
+	src, doc := parseMarkdown(md, prof)
+	return renderMarkdown(ctx, doc, src, fn, prof)
 }

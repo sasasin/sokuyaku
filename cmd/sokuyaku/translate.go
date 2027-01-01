@@ -6,7 +6,9 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -104,7 +106,18 @@ func writeOutputFile(path, content string) error {
 	return nil
 }
 
-func makeDocTranslator(eng *engine.Engine, opts cliOpts, sp *profile.SessionProfile) docconv.TranslateFunc {
+type chunkGenerator interface {
+	Generate(ctx context.Context, req engine.GenerateRequest) (*engine.GenerateResult, error)
+}
+
+type genRunner struct {
+	eng       *engine.Engine
+	gen       chunkGenerator
+	maxTokens int
+}
+
+func makeDocTranslator(r *genRunner, opts cliOpts, sp *profile.SessionProfile) docconv.TranslateFunc {
+	var profMu sync.Mutex
 	return func(ctx context.Context, chunk string) (string, error) {
 		prompt, err := pfml3.BuildPrompt(pfml3.Request{
 			Text:       chunk,
@@ -115,18 +128,120 @@ func makeDocTranslator(eng *engine.Engine, opts cliOpts, sp *profile.SessionProf
 		if err != nil {
 			return "", err
 		}
+		var localProf profile.SessionProfile
 		tEnc := time.Now()
-		promptIDs := eng.Tokenizer.Encode(prompt, true)
-		sp.Tokenize.EncodeCalls++
-		sp.Tokenize.EncodeTokens += int64(len(promptIDs))
-		sp.Tokenize.EncodeMS += float64(time.Since(tEnc).Microseconds()) / 1000.0
+		promptIDs := r.eng.Tokenizer.Encode(prompt, true)
+		localProf.Tokenize.EncodeCalls++
+		localProf.Tokenize.EncodeTokens += int64(len(promptIDs))
+		localProf.Tokenize.EncodeMS += float64(time.Since(tEnc).Microseconds()) / 1000.0
 
-		return runGenerateLoop(ctx, eng, promptIDs, opts, nil, sp)
+		translated, genErr := r.generate(ctx, promptIDs, nil, &localProf)
+		profMu.Lock()
+		sp.Merge(&localProf)
+		profMu.Unlock()
+		return translated, genErr
 	}
 }
 
+func translateChunksBatched(ctx context.Context, r *genRunner, sched *engine.BatchScheduler, plan *docconv.PreparedDocument, opts cliOpts, sp *profile.SessionProfile) (string, error) {
+	chunks := plan.Chunks()
+	n := len(chunks)
+	promptIDs := make([][]int32, n)
+	order := make([]int, n)
+	for i, chunk := range chunks {
+		prompt, err := pfml3.BuildPrompt(pfml3.Request{
+			Text:       chunk,
+			SourceLang: opts.from,
+			TargetLang: opts.to,
+			Form:       opts.form,
+		})
+		if err != nil {
+			return "", err
+		}
+		tEnc := time.Now()
+		ids := r.eng.Tokenizer.Encode(prompt, true)
+		sp.Tokenize.EncodeCalls++
+		sp.Tokenize.EncodeTokens += int64(len(ids))
+		sp.Tokenize.EncodeMS += float64(time.Since(tEnc).Microseconds()) / 1000.0
+		promptIDs[i] = ids
+		order[i] = i
+	}
+	// Longest-first (LPT) ordering keeps late-wave slots busy and avoids B=1 tails.
+	slices.SortStableFunc(order, func(a, b int) int {
+		return len(promptIDs[b]) - len(promptIDs[a])
+	})
+
+	type chunkState struct {
+		dec interface {
+			Push(int32) string
+			Flush() string
+		}
+		filter  *cliStopFilter
+		buf     strings.Builder
+		local   profile.SessionProfile
+		decMS   float64
+		stopHit bool
+	}
+	states := make([]chunkState, n)
+	reqs := make([]engine.GenerateRequest, n)
+	for pos, origIdx := range order {
+		st := &states[origIdx]
+		st.dec = r.eng.Tokenizer.NewStreamDecoder(true)
+		st.filter = newCLIStopFilter(pfml3.StopTokens)
+		reqs[pos] = engine.GenerateRequest{
+			PromptIDs: promptIDs[origIdx],
+			MaxTokens: r.maxTokens,
+			Profile:   &st.local,
+			OnToken: func(tok int32) bool {
+				t0 := time.Now()
+				piece := st.dec.Push(tok)
+				st.decMS += float64(time.Since(t0).Microseconds()) / 1000.0
+				if piece == "" {
+					return true
+				}
+				emit, hit := st.filter.push(piece)
+				st.buf.WriteString(emit)
+				if hit {
+					st.stopHit = true
+					return false
+				}
+				return true
+			},
+		}
+	}
+
+	results, genErr := sched.GenerateAll(ctx, reqs)
+	translated := make([]string, n)
+	for pos, origIdx := range order {
+		st := &states[origIdx]
+		sp.Merge(&st.local)
+		if genErr != nil || results == nil || results[pos] == nil {
+			continue
+		}
+		if tail := st.dec.Flush(); tail != "" && !st.stopHit {
+			emit, hit := st.filter.push(tail)
+			st.buf.WriteString(emit)
+			if hit {
+				st.stopHit = true
+			}
+		}
+		if !st.stopHit {
+			st.buf.WriteString(st.filter.flush())
+		}
+		sp.Tokenize.DecodeCalls++
+		sp.Tokenize.DecodeTokens += int64(len(results[pos].Tokens))
+		sp.Tokenize.DecodeMS += st.decMS
+		translated[origIdx] = st.buf.String()
+	}
+	if genErr != nil {
+		return "", genErr
+	}
+	return plan.Assemble(translated, &sp.DocConv)
+}
+
 func runDocumentTranslate(ctx context.Context, opts cliOpts, src *docconv.Source, out io.Writer, sp *profile.SessionProfile, tWall time.Time) int {
-	if _, err := docconv.ResolveOutputFormat(src.Format, opts.format); err != nil {
+	plan, err := docconv.PrepareDocument(src, opts.format, &sp.DocConv)
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
 		return 1
 	}
@@ -139,10 +254,15 @@ func runDocumentTranslate(ctx context.Context, opts cliOpts, src *docconv.Source
 		fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
 		return 1
 	}
+	effectiveBatch := min(plan.ChunkCount(), opts.maxBatch)
+	if effectiveBatch < 1 {
+		effectiveBatch = 1
+	}
 	eng, err := engine.LoadModel(engine.Options{
 		ModelPath:         modelPath,
 		GPUSpec:           opts.gpu,
 		MaxContext:        opts.maxCtx,
+		MaxBatch:          effectiveBatch,
 		EnablePrefixCache: true,
 	})
 	if err != nil {
@@ -151,8 +271,18 @@ func runDocumentTranslate(ctx context.Context, opts cliOpts, src *docconv.Source
 	}
 	defer eng.Close()
 	sp.Load = eng.LoadProfile()
+	sp.Infer.MaxBatch = eng.MaxBatch
 
-	translated, _, err := docconv.TranslateDocument(ctx, src, opts.format, makeDocTranslator(eng, opts, sp), &sp.DocConv)
+	var translated string
+	if effectiveBatch > 1 {
+		sched := engine.NewBatchScheduler(eng)
+		defer sched.Close()
+		runner := &genRunner{eng: eng, gen: sched, maxTokens: opts.maxTokens}
+		translated, err = translateChunksBatched(ctx, runner, sched, plan, opts, sp)
+	} else {
+		runner := &genRunner{eng: eng, gen: eng, maxTokens: opts.maxTokens}
+		translated, err = plan.Translate(ctx, 1, makeDocTranslator(runner, opts, sp), &sp.DocConv)
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ERROR: translation failed: %v\n", err)
 		return 1
@@ -175,8 +305,8 @@ func runDocumentTranslate(ctx context.Context, opts cliOpts, src *docconv.Source
 	return 0
 }
 
-func runGenerateLoop(ctx context.Context, eng *engine.Engine, promptIDs []int32, opts cliOpts, sink io.Writer, sp *profile.SessionProfile) (string, error) {
-	dec := eng.Tokenizer.NewStreamDecoder(true)
+func (r *genRunner) generate(ctx context.Context, promptIDs []int32, sink io.Writer, sp *profile.SessionProfile) (string, error) {
+	dec := r.eng.Tokenizer.NewStreamDecoder(true)
 	filter := newCLIStopFilter(pfml3.StopTokens)
 	var buf strings.Builder
 	var decMS float64
@@ -191,9 +321,9 @@ func runGenerateLoop(ctx context.Context, eng *engine.Engine, promptIDs []int32,
 		}
 	}
 
-	res, err := eng.Generate(ctx, engine.GenerateRequest{
+	res, err := r.gen.Generate(ctx, engine.GenerateRequest{
 		PromptIDs: promptIDs,
-		MaxTokens: opts.maxTokens,
+		MaxTokens: r.maxTokens,
 		Profile:   sp,
 		OnToken: func(tok int32) bool {
 			t0 := time.Now()
@@ -297,7 +427,8 @@ func runStreamPlainStdin(ctx context.Context, opts cliOpts, prompt string, out i
 	sp.Tokenize.EncodeTokens = int64(len(promptIDs))
 	sp.Tokenize.EncodeMS = float64(time.Since(tEnc).Microseconds()) / 1000.0
 
-	translated, err := runGenerateLoop(ctx, eng, promptIDs, opts, out, sp)
+	runner := &genRunner{eng: eng, gen: eng, maxTokens: opts.maxTokens}
+	translated, err := runner.generate(ctx, promptIDs, out, sp)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ERROR: translation failed: %v\n", err)
 		return 1
