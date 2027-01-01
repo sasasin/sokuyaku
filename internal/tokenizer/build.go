@@ -3,9 +3,11 @@ package tokenizer
 import (
 	"fmt"
 	"math"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"unicode/utf8"
 
 	"github.com/sasasin/sokuyaku/internal/gguf"
@@ -179,21 +181,25 @@ func Build(tokens []string, scores []float32, tokenTypes []int32, cfg gguf.PLaMo
 		return nil, fmt.Errorf("invalid vocab slices: tokens=%d scores=%d", len(tokens), len(scores))
 	}
 	var byteTokens [256]int32
-	var toSuffixID map[int64]int32
+	var suffixTable []suffixSlot
+	var suffixMask uint64
 	var table []tableRow
+	var mmapData []byte
 	cachePath, hasCachePath := tokCachePath(tokCacheKey(tokens, scores, tokenTypes))
 	var cacheHit bool
 	if hasCachePath {
-		byteTokens, toSuffixID, table, cacheHit = loadTokCache(cachePath)
+		byteTokens, suffixTable, suffixMask, table, mmapData, cacheHit = loadTokCache(cachePath)
 	}
 	if !cacheHit {
 		entries, err := buildSuffixEntries(tokens, scores, tokenTypes, &byteTokens)
 		if err != nil {
 			return nil, err
 		}
+		var toSuffixID map[int64]int32
 		toSuffixID, table = buildAhoCorasickTable(entries)
+		suffixTable, suffixMask = buildSuffixHashTable(toSuffixID)
 		if hasCachePath {
-			saveTokCache(cachePath, byteTokens, toSuffixID, table)
+			saveTokCache(cachePath, byteTokens, suffixTable, table)
 		}
 	}
 	breakSpaces := cfg.BreakSpaces
@@ -204,11 +210,12 @@ func Build(tokens []string, scores []float32, tokenTypes []int32, cfg gguf.PLaMo
 	if breakRepeated <= 0 {
 		breakRepeated = 4
 	}
-	return &Tokenizer{
+	tok := &Tokenizer{
 		tokens:        tokens,
 		tokenTypes:    tokenTypes,
 		byteTokens:    byteTokens,
-		toSuffixID:    toSuffixID,
+		suffixTable:   suffixTable,
+		suffixMask:    suffixMask,
 		table:         table,
 		bosID:         cfg.BOSTokenID,
 		eosID:         cfg.EOSTokenID,
@@ -219,7 +226,13 @@ func Build(tokens []string, scores []float32, tokenTypes []int32, cfg gguf.PLaMo
 		addBOS:        cfg.AddBOS,
 		breakSpaces:   breakSpaces,
 		breakRepeated: breakRepeated,
-	}, nil
+	}
+	if mmapData != nil {
+		runtime.AddCleanup(tok, func(mm []byte) {
+			_ = syscall.Munmap(mm)
+		}, mmapData)
+	}
+	return tok, nil
 }
 
 // LoadFromGGUF builds a PLaMo-3 Tokenizer from an opened GGUF file.

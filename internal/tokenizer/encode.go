@@ -114,11 +114,7 @@ func (t *Tokenizer) nextSuffixID(suffixID int32, c rune) int32 {
 	for p := int(suffixID); p < len(t.table); p++ {
 		row := t.table[p]
 		code := (int64(c) << 32) | int64(row.pieceID)
-		if sid, ok := t.toSuffixID[code]; ok {
-			next = sid
-		} else {
-			next = 0
-		}
+		next = t.lookupSuffixID(code)
 		if next > 0 || row.score == unknownScore {
 			break
 		}

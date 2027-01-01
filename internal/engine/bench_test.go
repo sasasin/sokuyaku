@@ -110,7 +110,7 @@ func runModelBench(t *testing.T, size string, b8MaxToks int) {
 	g := loadGolden08B(t)
 	longCase := g.Entries[4] // en_ja_long (146 prompt toks, ~144 gen toks)
 
-	if _, err = eng.Generate(context.Background(), GenerateRequest{PromptIDs: g.Entries[0].TokenIDs, MaxTokens: 8}); err != nil {
+	if _, err = eng.Generate(context.Background(), GenerateRequest{PromptIDs: longCase.TokenIDs, MaxTokens: 8}); err != nil {
 		t.Fatalf("warmup(%s): %v", size, err)
 	}
 	if gp := eng.GPUProfiler(); gp != nil {

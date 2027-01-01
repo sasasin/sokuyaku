@@ -16,12 +16,19 @@ type tableRow struct {
 	pieceID  int32
 }
 
+type suffixSlot struct {
+	key int64
+	val int32
+	pad int32
+}
+
 // Tokenizer implements the PLaMo-3 Aho-Corasick + reverse Viterbi DP tokenizer.
 type Tokenizer struct {
 	tokens        []string
 	tokenTypes    []int32
 	byteTokens    [256]int32
-	toSuffixID    map[int64]int32
+	suffixTable   []suffixSlot
+	suffixMask    uint64
 	table         []tableRow
 	bosID         int32
 	eosID         int32
@@ -32,6 +39,31 @@ type Tokenizer struct {
 	addBOS        bool
 	breakSpaces   int
 	breakRepeated int
+}
+
+func hashPieceCode(k int64) uint64 {
+	x := uint64(k)
+	x ^= x >> 33
+	x *= 0xff51afd7ed558ccd
+	x ^= x >> 33
+	return x
+}
+
+func (t *Tokenizer) lookupSuffixID(code int64) int32 {
+	if len(t.suffixTable) == 0 {
+		return 0
+	}
+	idx := hashPieceCode(code) & t.suffixMask
+	for {
+		slot := t.suffixTable[idx]
+		if slot.val == 0 {
+			return 0
+		}
+		if slot.key == code {
+			return slot.val
+		}
+		idx = (idx + 1) & t.suffixMask
+	}
 }
 
 // VocabSize returns the number of vocabulary tokens.
