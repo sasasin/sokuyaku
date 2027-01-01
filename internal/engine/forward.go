@@ -103,6 +103,11 @@ func (e *Engine) recordLayer(cb *vk.CommandBuffer, lw *gpuLayer, pos uint32) err
 // ForwardStep executes one token forward pass at pos in a single Vulkan command buffer.
 // When wantLogits is true, full logits are copied to the host staging buffer (accessible via LastLogits).
 func (e *Engine) ForwardStep(tok int32, pos int, wantLogits bool) (int32, error) {
+	return e.ForwardStepEx(tok, pos, wantLogits, true)
+}
+
+// ForwardStepEx executes one token forward pass at pos, skipping output_norm/lm_head/argmax when needArgmax is false.
+func (e *Engine) ForwardStepEx(tok int32, pos int, wantLogits bool, needArgmax bool) (int32, error) {
 	if pos < 0 || pos >= e.MaxCtx {
 		return 0, fmt.Errorf("position %d out of range [0, %d)", pos, e.MaxCtx)
 	}
@@ -132,28 +137,30 @@ func (e *Engine) ForwardStep(tok int32, pos int, wantLogits bool) (int32, error)
 		}
 	}
 
-	normPC := spirv.RMSNormPC{AddrX: e.scratch.h, AddrW: e.outNorm, AddrOut: e.scratch.normed, N: d, Eps: eps}
-	e.ctx.CmdBindDispatch(cb, e.pipes.rmsnorm, unsafe.Pointer(&normPC), uint32(unsafe.Sizeof(normPC)), [3]uint32{1, 1, 1})
-	e.ctx.CmdBarrierCompute(cb)
+	if needArgmax || wantLogits {
+		normPC := spirv.RMSNormPC{AddrX: e.scratch.h, AddrW: e.outNorm, AddrOut: e.scratch.normed, N: d, Eps: eps}
+		e.ctx.CmdBindDispatch(cb, e.pipes.rmsnorm, unsafe.Pointer(&normPC), uint32(unsafe.Sizeof(normPC)), [3]uint32{1, 1, 1})
+		e.ctx.CmdBarrierCompute(cb)
 
-	if err := e.recordMatVec(cb, e.output, e.scratch.normed, e.scratch.logits); err != nil {
-		return 0, err
-	}
-	e.ctx.CmdBarrierCompute(cb)
+		if err := e.recordMatVec(cb, e.output, e.scratch.normed, e.scratch.logits); err != nil {
+			return 0, err
+		}
+		e.ctx.CmdBarrierCompute(cb)
 
-	a1PC := spirv.ArgmaxStage1PC{AddrLogits: e.scratch.logits, AddrVals: e.scratch.stage1Val, AddrIdxs: e.scratch.stage1Idx, N: vocab}
-	e.ctx.CmdBindDispatch(cb, e.pipes.argmaxStage1, unsafe.Pointer(&a1PC), uint32(unsafe.Sizeof(a1PC)), [3]uint32{256, 1, 1})
-	e.ctx.CmdBarrierCompute(cb)
+		a1PC := spirv.ArgmaxStage1PC{AddrLogits: e.scratch.logits, AddrVals: e.scratch.stage1Val, AddrIdxs: e.scratch.stage1Idx, N: vocab}
+		e.ctx.CmdBindDispatch(cb, e.pipes.argmaxStage1, unsafe.Pointer(&a1PC), uint32(unsafe.Sizeof(a1PC)), [3]uint32{256, 1, 1})
+		e.ctx.CmdBarrierCompute(cb)
 
-	a2PC := spirv.ArgmaxStage2PC{AddrVals: e.scratch.stage1Val, AddrIdxs: e.scratch.stage1Idx, AddrOut: e.scratch.argmaxOut, Count: 256}
-	e.ctx.CmdBindDispatch(cb, e.pipes.argmaxStage2, unsafe.Pointer(&a2PC), uint32(unsafe.Sizeof(a2PC)), [3]uint32{1, 1, 1})
-	e.ctx.CmdBarrierAll(cb)
+		a2PC := spirv.ArgmaxStage2PC{AddrVals: e.scratch.stage1Val, AddrIdxs: e.scratch.stage1Idx, AddrOut: e.scratch.argmaxOut, Count: 256}
+		e.ctx.CmdBindDispatch(cb, e.pipes.argmaxStage2, unsafe.Pointer(&a2PC), uint32(unsafe.Sizeof(a2PC)), [3]uint32{1, 1, 1})
+		e.ctx.CmdBarrierAll(cb)
 
-	outOff := e.scratch.argmaxOut - e.scratch.buf.BDA
-	e.ctx.CmdCopyBuffer(cb, e.scratch.buf, outOff, e.scratch.hostOut, 0, 4)
-	if wantLogits {
-		logOff := e.scratch.logits - e.scratch.buf.BDA
-		e.ctx.CmdCopyBuffer(cb, e.scratch.buf, logOff, e.scratch.hostLogit, 0, uint64(vocab)*4)
+		outOff := e.scratch.argmaxOut - e.scratch.buf.BDA
+		e.ctx.CmdCopyBuffer(cb, e.scratch.buf, outOff, e.scratch.hostOut, 0, 4)
+		if wantLogits {
+			logOff := e.scratch.logits - e.scratch.buf.BDA
+			e.ctx.CmdCopyBuffer(cb, e.scratch.buf, logOff, e.scratch.hostLogit, 0, uint64(vocab)*4)
+		}
 	}
 	if e.gpuProf != nil {
 		e.gpuProf.EndCB(cb)
@@ -168,6 +175,9 @@ func (e *Engine) ForwardStep(tok int32, pos int, wantLogits bool) (int32, error)
 		if err := e.gpuProf.Flush(); err != nil {
 			return 0, err
 		}
+	}
+	if !needArgmax && !wantLogits {
+		return 0, nil
 	}
 	return int32(*e.scratch.hostTok), nil
 }

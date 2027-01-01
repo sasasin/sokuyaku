@@ -79,7 +79,8 @@ func (e *Engine) Generate(ctx context.Context, req GenerateRequest) (*GenerateRe
 			recordGenProfile(req.Profile, len(req.PromptIDs), res)
 			return res, ctx.Err()
 		}
-		nextTok, err = e.ForwardStep(tok, pos, false)
+		needArgmax := pos == len(req.PromptIDs)-1
+		nextTok, err = e.ForwardStepEx(tok, pos, false, needArgmax)
 		if err != nil {
 			return nil, err
 		}

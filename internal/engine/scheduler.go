@@ -208,15 +208,21 @@ func (s *BatchScheduler) loop() {
 		}
 
 		items = items[:len(active)]
+		needArgmax := false
 		for i, r := range active {
 			tok := r.nextTok
 			if !r.inDecode {
 				tok = r.req.PromptIDs[r.prefillIdx]
+				if r.prefillIdx+1 == len(r.req.PromptIDs) {
+					needArgmax = true
+				}
+			} else {
+				needArgmax = true
 			}
 			items[i] = BatchItem{Token: tok, Pos: r.pos, Slot: r.slot}
 		}
 
-		nextToks, err := s.eng.ForwardBatchStep(items, false)
+		nextToks, err := s.eng.ForwardBatchStepEx(items, false, needArgmax)
 		if err != nil {
 			for _, r := range active {
 				s.freeSlots = append(s.freeSlots, r.slot)
