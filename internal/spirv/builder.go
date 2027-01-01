@@ -100,6 +100,7 @@ const (
 
 	// MemoryAccess
 	MemAccessAligned           uint32 = 0x2
+	MemAccessNontemporal       uint32 = 0x4
 	MemAccessNonPrivatePointer uint32 = 0x20
 
 	// Scope

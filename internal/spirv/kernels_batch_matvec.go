@@ -23,7 +23,7 @@ type MatVecQ6KBatchPC struct {
 }
 
 type matVecBatchArgs struct {
-	wBuf, xBuf, yF32, row, cols, batch, lane uint32
+	xBuf, yF32, row, cols, batch, lane uint32
 }
 
 const maxKernelBatch = 8
@@ -37,32 +37,33 @@ func BuildMatVecQ4KBatch() []uint32 {
 	kb := NewKernelBuilder(128, types, offsets, true)
 	kb.BeginMain(128)
 
-	wU32 := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(0, kb.TU64))
+	wAddr := kb.LoadPC(0, kb.TU64)
 	xV4 := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(1, kb.TU64))
 	yF32 := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(2, kb.TU64))
 	rows := kb.LoadPC(3, kb.TU32)
 	cols := kb.LoadPC(4, kb.TU32)
 	batch := kb.LoadPC(5, kb.TU32)
+	nBlocks := kb.Shr(cols, kb.C8)
+	bufs := emitQ4KSoABufs(kb, wAddr, kb.IMul(rows, nBlocks))
 
 	wave := kb.Shr(kb.LocalIdx(), kb.C5)
 	lane := kb.SubLane()
 	row := kb.IAdd(kb.Shl(kb.WGIdX(), kb.C2), wave)
 
 	kb.If(kb.ULt(row, rows), func() {
-		emitMatVecQ4KBatchRowFast(kb, matVecBatchArgs{wBuf: wU32, xBuf: xV4, yF32: yF32, row: row, cols: cols, batch: batch, lane: lane}, rows)
+		emitMatVecQ4KBatchSoARow(kb, bufs, matVecBatchArgs{xBuf: xV4, yF32: yF32, row: row, cols: cols, batch: batch, lane: lane}, rows)
 	})
 	return kb.EndMain()
 }
 
-func emitMatVecQ4KBatchRowFast(kb *KernelBuilder, a matVecBatchArgs, rows uint32) {
-	c36 := kb.M.ConstantU32(kb.TU32, 36)
+func emitMatVecQ4KBatchSoARow(kb *KernelBuilder, bufs q4kSoABufs, a matVecBatchArgs, rows uint32) {
 	c64 := kb.M.ConstantU32(kb.TU32, 64)
 	c0F := kb.M.ConstantU32(kb.TU32, 0x0F)
 	c24 := kb.M.ConstantU32(kb.TU32, 24)
 
 	nBlocks := kb.Shr(a.cols, kb.C8)
 	colsV4 := kb.Shr(a.cols, kb.C2)
-	rowU32 := kb.IMul(a.row, kb.IMul(nBlocks, c36))
+	rowBlk := kb.IMul(a.row, nBlocks)
 	g := kb.Shr(a.lane, kb.C3)
 	q := kb.BitAnd(a.lane, kb.C7)
 	xvOff := kb.IAdd(kb.Shl(g, kb.C4), q)
@@ -75,12 +76,13 @@ func emitMatVecQ4KBatchRowFast(kb *KernelBuilder, a matVecBatchArgs, rows uint32
 	shifts := []uint32{kb.C0, kb.C8, kb.C16, c24}
 
 	kb.ForU32DontUnroll(kb.C0, nBlocks, kb.C1, func(b uint32) {
-		blk := kb.IAdd(rowU32, kb.IMul(b, c36))
-		d, dmin := unpackHalf2F32(kb, kb.LoadU32(a.wBuf, blk))
-		s0 := kb.LoadU32(a.wBuf, kb.IAdd(blk, kb.C1))
-		s1 := kb.LoadU32(a.wBuf, kb.IAdd(blk, kb.C2))
-		s2 := kb.LoadU32(a.wBuf, kb.IAdd(blk, kb.C3))
-		qs := kb.LoadU32(a.wBuf, kb.IAdd(kb.IAdd(blk, kb.C4), a.lane))
+		blk := kb.IAdd(rowBlk, b)
+		hdr := kb.LoadVec4U32(bufs.hdrV4, blk)
+		d, dmin := unpackHalf2F32(kb, kb.Extract(kb.TU32, hdr, 0))
+		s0 := kb.Extract(kb.TU32, hdr, 1)
+		s1 := kb.Extract(kb.TU32, hdr, 2)
+		s2 := kb.Extract(kb.TU32, hdr, 3)
+		qs := kb.LoadU32(bufs.qsU32, kb.IAdd(kb.Shl(blk, kb.C5), a.lane))
 
 		sc0, m0, sc1, m1 := decodeQ4KScaleMinWords(kb, s0, s1, s2, g)
 		d0, min0 := kb.FMul(d, sc0), kb.FMul(dmin, m0)
@@ -129,19 +131,21 @@ func BuildMatVecQ6KBatch() []uint32 {
 	kb := NewKernelBuilder(128, types, offsets, true)
 	kb.BeginMain(128)
 
-	wU16 := kb.U64ToBuf(kb.PtrBufU16, kb.LoadPC(0, kb.TU64))
+	wAddr := kb.LoadPC(0, kb.TU64)
 	xF32 := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(1, kb.TU64))
 	yF32 := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(2, kb.TU64))
 	rows := kb.LoadPC(3, kb.TU32)
 	cols := kb.LoadPC(4, kb.TU32)
 	batch := kb.LoadPC(5, kb.TU32)
+	nBlocks := kb.Shr(cols, kb.C8)
+	bufs := emitQ6KSoABufs(kb, wAddr, kb.IMul(rows, nBlocks))
 
 	wave := kb.Shr(kb.LocalIdx(), kb.C5)
 	lane := kb.SubLane()
 	row := kb.IAdd(kb.Shl(kb.WGIdX(), kb.C2), wave)
 
 	kb.If(kb.ULt(row, rows), func() {
-		emitMatVecQ6KBatchRowFast(kb, matVecBatchArgs{wBuf: wU16, xBuf: xF32, yF32: yF32, row: row, cols: cols, batch: batch, lane: lane}, rows)
+		emitMatVecQ6KBatchSoARow(kb, bufs, matVecBatchArgs{xBuf: xF32, yF32: yF32, row: row, cols: cols, batch: batch, lane: lane}, rows)
 	})
 	return kb.EndMain()
 }
@@ -151,30 +155,29 @@ type q6kDecodedPair struct {
 	d  uint32
 }
 
-func decodeQ6KSubLanePair(kb *KernelBuilder, wU16, blkU16, lane uint32) (q6kDecodedPair, uint32) {
+func decodeQ6KSoASubLanePair(kb *KernelBuilder, bufs q6kSoABufs, blk, lane uint32) (q6kDecodedPair, uint32) {
 	c0F := kb.M.ConstantU32(kb.TU32, 0x0F)
 	c15 := kb.M.ConstantU32(kb.TU32, 15)
 	c32 := kb.M.ConstantU32(kb.TU32, 32)
-	c64 := kb.M.ConstantU32(kb.TU32, 64)
-	c96 := kb.M.ConstantU32(kb.TU32, 96)
+	c6 := kb.M.ConstantU32(kb.TU32, 6)
 	c128 := kb.M.ConstantU32(kb.TU32, 128)
-	c104 := kb.M.ConstantU32(kb.TU32, 104)
 
 	half := kb.Shr(lane, kb.C4)
 	q := kb.BitAnd(lane, c15)
 	is := kb.Shr(q, kb.C3)
 
-	d := kb.UnpackFP16Low(kb.LoadU16AsU32(wU16, kb.IAdd(blkU16, c104)))
-	ql0 := kb.LoadU16AsU32(wU16, kb.IAdd(blkU16, kb.IAdd(kb.Shl(half, kb.C5), q)))
-	ql1 := kb.LoadU16AsU32(wU16, kb.IAdd(blkU16, kb.IAdd(kb.IAdd(kb.Shl(half, kb.C5), kb.C16), q)))
-	qh := kb.LoadU16AsU32(wU16, kb.IAdd(blkU16, kb.IAdd(c64, kb.IAdd(kb.Shl(half, kb.C4), q))))
+	d := kb.UnpackFP16Low(kb.LoadU16AsU32(bufs.dU16, blk))
+	qlBase := kb.IAdd(kb.Shl(blk, c6), kb.IAdd(kb.Shl(half, kb.C5), q))
+	ql0 := kb.LoadU16AsU32(bufs.qlU16, qlBase)
+	ql1 := kb.LoadU16AsU32(bufs.qlU16, kb.IAdd(qlBase, kb.C16))
+	qh := kb.LoadU16AsU32(bufs.qhU16, kb.IAdd(kb.Shl(blk, kb.C5), kb.IAdd(kb.Shl(half, kb.C4), q)))
 
-	scBase := kb.IAdd(blkU16, kb.IAdd(c96, kb.Shl(half, kb.C2)))
+	scBase := kb.IAdd(kb.Shl(blk, kb.C3), kb.Shl(half, kb.C2))
 	scShift := kb.Shl(is, kb.C3)
-	s0 := loadSignedI8FromU16(kb, kb.LoadU16AsU32(wU16, scBase), scShift)
-	s1 := loadSignedI8FromU16(kb, kb.LoadU16AsU32(wU16, kb.IAdd(scBase, kb.C1)), scShift)
-	s2 := loadSignedI8FromU16(kb, kb.LoadU16AsU32(wU16, kb.IAdd(scBase, kb.C2)), scShift)
-	s3 := loadSignedI8FromU16(kb, kb.LoadU16AsU32(wU16, kb.IAdd(scBase, kb.C3)), scShift)
+	s0 := loadSignedI8FromU16(kb, kb.LoadU16AsU32(bufs.scU16, scBase), scShift)
+	s1 := loadSignedI8FromU16(kb, kb.LoadU16AsU32(bufs.scU16, kb.IAdd(scBase, kb.C1)), scShift)
+	s2 := loadSignedI8FromU16(kb, kb.LoadU16AsU32(bufs.scU16, kb.IAdd(scBase, kb.C2)), scShift)
+	s3 := loadSignedI8FromU16(kb, kb.LoadU16AsU32(bufs.scU16, kb.IAdd(scBase, kb.C3)), scShift)
 
 	var out q6kDecodedPair
 	out.d = d
@@ -191,14 +194,13 @@ func decodeQ6KSubLanePair(kb *KernelBuilder, wU16, blkU16, lane uint32) (q6kDeco
 	return out, kb.IAdd(kb.IMul(half, c128), kb.Shl(q, kb.C1))
 }
 
-func emitMatVecQ6KBatchRowFast(kb *KernelBuilder, a matVecBatchArgs, rows uint32) {
-	c105 := kb.M.ConstantU32(kb.TU32, 105)
+func emitMatVecQ6KBatchSoARow(kb *KernelBuilder, bufs q6kSoABufs, a matVecBatchArgs, rows uint32) {
 	c256 := kb.M.ConstantU32(kb.TU32, 256)
 	c32 := kb.M.ConstantU32(kb.TU32, 32)
 	c64 := kb.M.ConstantU32(kb.TU32, 64)
 	c96 := kb.M.ConstantU32(kb.TU32, 96)
 	nBlocks := kb.Shr(a.cols, kb.C8)
-	rowU16 := kb.IMul(a.row, kb.IMul(nBlocks, c105))
+	rowBlk := kb.IMul(a.row, nBlocks)
 
 	accs := make([]uint32, maxKernelBatch)
 	for bi := range maxKernelBatch {
@@ -207,8 +209,7 @@ func emitMatVecQ6KBatchRowFast(kb *KernelBuilder, a matVecBatchArgs, rows uint32
 	}
 
 	kb.ForU32DontUnroll(kb.C0, nBlocks, kb.C1, func(b uint32) {
-		blkU16 := kb.IAdd(rowU16, kb.IMul(b, c105))
-		pair, laneOff := decodeQ6KSubLanePair(kb, a.wBuf, blkU16, a.lane)
+		pair, laneOff := decodeQ6KSoASubLanePair(kb, bufs, kb.IAdd(rowBlk, b), a.lane)
 		xBase := kb.IAdd(kb.IMul(b, c256), laneOff)
 		for bi := range uint32(maxKernelBatch) {
 			cBi := kb.M.ConstantU32(kb.TU32, bi)

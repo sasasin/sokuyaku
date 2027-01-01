@@ -359,6 +359,14 @@ func (kb *KernelBuilder) LoadVec4U32(bufV4, idx uint32) uint32 {
 	return v
 }
 
+func (kb *KernelBuilder) LoadVec4U32NT(bufV4, idx uint32) uint32 {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, kb.PtrVec4U32, p, bufV4, kb.C0, idx)
+	v := kb.M.NewID()
+	kb.M.Op(OpLoad, kb.TVec4U32, v, p, MemAccessAligned|MemAccessNontemporal|MemAccessNonPrivatePointer, 16)
+	return v
+}
+
 func (kb *KernelBuilder) Extract(resType, vec, comp uint32) uint32 {
 	r := kb.M.NewID()
 	kb.M.Op(OpCompositeExtract, resType, r, vec, comp)
@@ -435,6 +443,12 @@ func (kb *KernelBuilder) StoreU16(bufU16, idx, val uint32) {
 	p := kb.M.NewID()
 	kb.M.Op(OpAccessChain, kb.PtrU16, p, bufU16, kb.C0, idx)
 	kb.M.Op(OpStore, p, val, MemAccessAligned|MemAccessNonPrivatePointer, 2)
+}
+
+func (kb *KernelBuilder) StoreU16FromU32(bufU16, idx, valU32 uint32) {
+	v16 := kb.M.NewID()
+	kb.M.Op(OpUConvert, kb.TU16, v16, valU32)
+	kb.StoreU16(bufU16, idx, v16)
 }
 
 func (kb *KernelBuilder) LoadU8AsU32(bufU8, idx uint32) uint32 {

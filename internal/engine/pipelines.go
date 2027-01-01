@@ -35,6 +35,8 @@ type Pipelines struct {
 	argmaxStage2Batch       *vk.ComputePipeline
 	coopMatMulQ4K           *vk.ComputePipeline
 	coopMatMulQ6K           *vk.ComputePipeline
+	repackQ4KSoA            *vk.ComputePipeline
+	repackQ6KSoA            *vk.ComputePipeline
 	named                   []*vk.ComputePipeline
 }
 
@@ -58,6 +60,10 @@ func NewPipelines(ctx *vk.Context) (*Pipelines, error) {
 		return nil, err
 	}
 	if err := initPipelinesPrefill(ctx, p); err != nil {
+		p.Close()
+		return nil, err
+	}
+	if err := initPipelinesRepack(ctx, p); err != nil {
 		p.Close()
 		return nil, err
 	}
@@ -282,6 +288,25 @@ func initPipelinesPrefill(ctx *vk.Context, p *Pipelines) error {
 	return nil
 }
 
+func initPipelinesRepack(ctx *vk.Context, p *Pipelines) error {
+	var rpPC spirv.RepackSoAPC
+	var err error
+	if p.repackQ4KSoA, err = ctx.CreateComputePipeline(spirv.BuildRepackQ4KSoA(), uint32(unsafe.Sizeof(rpPC)), 32); err != nil {
+		return fmt.Errorf("create repack_q4k_soa: %w", err)
+	}
+	p.repackQ4KSoA.Name = "repack_q4k_soa"
+	ctx.SetPipelineName(p.repackQ4KSoA, "repack_q4k_soa")
+	p.named = append(p.named, p.repackQ4KSoA)
+
+	if p.repackQ6KSoA, err = ctx.CreateComputePipeline(spirv.BuildRepackQ6KSoA(), uint32(unsafe.Sizeof(rpPC)), 32); err != nil {
+		return fmt.Errorf("create repack_q6k_soa: %w", err)
+	}
+	p.repackQ6KSoA.Name = "repack_q6k_soa"
+	ctx.SetPipelineName(p.repackQ6KSoA, "repack_q6k_soa")
+	p.named = append(p.named, p.repackQ6KSoA)
+	return nil
+}
+
 // Close destroys all compiled compute pipelines.
 func (p *Pipelines) Close() {
 	if p == nil || p.ctx == nil {
@@ -315,6 +340,8 @@ func (p *Pipelines) Close() {
 	p.argmaxStage2Batch = nil
 	p.coopMatMulQ4K = nil
 	p.coopMatMulQ6K = nil
+	p.repackQ4KSoA = nil
+	p.repackQ6KSoA = nil
 }
 
 // DispatchCopyF32 records an FP32 copy dispatch via Buffer Device Address.

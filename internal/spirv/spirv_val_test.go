@@ -40,6 +40,8 @@ func allProdKernelCases() []prodKernelCase {
 		{"argmax_stage2_batch", BuildArgmaxStage2Batch, ArgmaxStage2PC{}},
 		{"coop_matmul_q4k", BuildCoopMatMulQ4K, CoopMatMulPC{}},
 		{"coop_matmul_q6k", BuildCoopMatMulQ6K, CoopMatMulPC{}},
+		{"repack_q4k_soa", BuildRepackQ4KSoA, RepackSoAPC{}},
+		{"repack_q6k_soa", BuildRepackQ6KSoA, RepackSoAPC{}},
 	}
 }
 
