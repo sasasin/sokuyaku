@@ -203,6 +203,60 @@ func TestSWABoundaryWrap(t *testing.T) {
 	t.Logf("SWA wrap check passed at pos=2059 (next tok=%d)", tok)
 }
 
+func TestLoadTokenizerReuseAndEffectiveCtxKV08B(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU effectiveCtx test in -short mode")
+	}
+	modelPath, err := modelpath.Resolve(modelpath.Options{Size: "0.8b"})
+	if err != nil {
+		t.Skipf("0.8b model not cached: %v", err)
+	}
+	tok, tokMS, err := LoadTokenizer(modelPath)
+	if err != nil {
+		t.Fatalf("LoadTokenizer: %v", err)
+	}
+	t.Logf("[PRELOAD_TOK] model=0.8b tok_ms=%.2f", tokMS)
+
+	g := loadGolden08B(t)
+	prompt := g.Entries[1].TokenIDs
+
+	fullEng, err := LoadModel(Options{ModelPath: modelPath, MaxContext: 16384})
+	if err != nil {
+		t.Fatalf("LoadModel(full): %v", err)
+	}
+	fullKV := fullEng.LoadProfile().KVBytes
+	fullRes, err := fullEng.Generate(context.Background(), GenerateRequest{PromptIDs: prompt, MaxTokens: 64})
+	fullEng.Close()
+	if err != nil {
+		t.Fatalf("full Generate: %v", err)
+	}
+
+	effCtx := 2560
+	smallEng, err := LoadModel(Options{ModelPath: modelPath, MaxContext: effCtx, Tokenizer: tok})
+	if err != nil {
+		t.Fatalf("LoadModel(small): %v", err)
+	}
+	defer smallEng.Close()
+	prof := smallEng.LoadProfile()
+	if prof.EffectiveCtx != effCtx {
+		t.Fatalf("EffectiveCtx=%d, want %d", prof.EffectiveCtx, effCtx)
+	}
+	ratio := float64(prof.KVBytes) / float64(fullKV)
+	t.Logf("[AUTO_CTX_KV] model=0.8b full_kv=%d small_kv=%d ratio=%.3f saved=%.1f%%", fullKV, prof.KVBytes, ratio, (1-ratio)*100)
+	if ratio >= 0.65 {
+		t.Fatalf("expected significant KV VRAM savings at ctx=%d vs 16384: full=%d small=%d (ratio=%.3f)", effCtx, fullKV, prof.KVBytes, ratio)
+	}
+	smallRes, err := smallEng.Generate(context.Background(), GenerateRequest{PromptIDs: prompt, MaxTokens: 64})
+	if err != nil {
+		t.Fatalf("small Generate: %v", err)
+	}
+	fullTxt := pfml3.CleanOutput(tok.Decode(fullRes.Tokens, true))
+	smallTxt := pfml3.CleanOutput(tok.Decode(smallRes.Tokens, true))
+	if smallTxt != fullTxt {
+		t.Fatalf("output mismatch:\nfull =%q\nsmall=%q", fullTxt, smallTxt)
+	}
+}
+
 func TestFlashAttnPrefillParity(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping FlashAttention prefill parity test in -short mode")

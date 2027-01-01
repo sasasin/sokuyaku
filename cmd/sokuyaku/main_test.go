@@ -92,6 +92,25 @@ func TestParseArgsAndRun(t *testing.T) {
 	}
 }
 
+func TestComputeEffectiveCtx(t *testing.T) {
+	cases := []struct {
+		prompt, maxTok, maxCtx, want int
+	}{
+		{50, 256, 16384, 512},
+		{512, 2048, 16384, 2560},
+		{1, 10, 16384, 256},
+		{100, 2048, 16384, 2304},
+		{20000, 2048, 16384, 16384},
+		{50, 256, 128, 128},
+		{50, 256, 0, 512},
+	}
+	for _, tc := range cases {
+		if got := computeEffectiveCtx(tc.prompt, tc.maxTok, tc.maxCtx); got != tc.want {
+			t.Errorf("computeEffectiveCtx(%d, %d, %d) = %d, want %d", tc.prompt, tc.maxTok, tc.maxCtx, got, tc.want)
+		}
+	}
+}
+
 func TestCLIStopFilter(t *testing.T) {
 	f := newCLIStopFilter(pfml3.StopTokens)
 	var out strings.Builder
