@@ -11,7 +11,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/sasasin/sokuyaku/internal/benchdata"
 	"github.com/sasasin/sokuyaku/internal/engine"
@@ -245,10 +247,15 @@ func TestSakuttoProtocolE2EWithVulkan08B(t *testing.T) {
 
 func postCompletion(t *testing.T, url, prompt string, stream bool) (text, finish string) {
 	t.Helper()
+	return postCompletionWithMax(t, url, prompt, 64, stream)
+}
+
+func postCompletionWithMax(t *testing.T, url, prompt string, maxTokens int, stream bool) (text, finish string) {
+	t.Helper()
 	payload, _ := json.Marshal(map[string]any{
 		"model":       "plamo-3-translate",
 		"prompt":      prompt,
-		"max_tokens":  64,
+		"max_tokens":  maxTokens,
 		"temperature": 0,
 		"stop":        pfml3.StopTokens,
 		"stream":      stream,
@@ -367,4 +374,72 @@ func TestSpeculativeBackendHTTP08B(t *testing.T) {
 			t.Fatalf("stream=%v mismatch: base=(%q,%q) spec=(%q,%q) want=%q", stream, bTxt, bFin, sTxt, sFin, e.OutputText)
 		}
 	}
+}
+
+func TestServer16ConcurrentSSE08B(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping 16-way concurrent HTTP SSE GPU test in -short mode")
+	}
+	modelPath, err := modelpath.Resolve(modelpath.Options{Size: "0.8b"})
+	if err != nil {
+		t.Skipf("0.8b model not cached: %v", err)
+	}
+	eng, err := engine.LoadModel(engine.Options{ModelPath: modelPath, MaxContext: 2048, MaxBatch: engine.MaxBatchLimit})
+	if err != nil {
+		t.Fatalf("LoadModel: %v", err)
+	}
+	defer eng.Close()
+
+	sched := engine.NewBatchScheduler(eng)
+	defer sched.Close()
+
+	srv := New(NewSchedulerBackend(sched, "0.8b"))
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	raw, err := os.ReadFile(filepath.Join("..", "benchdata", "golden_0.8b.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var g benchdata.GoldenFile
+	if err := json.Unmarshal(raw, &g); err != nil {
+		t.Fatal(err)
+	}
+	base := g.Entries[:8]
+	wantText := make([]string, len(base))
+	for i, e := range base {
+		txt, fin := postCompletionWithMax(t, ts.URL, e.Prompt, 256, true)
+		if fin != "stop" || strings.TrimSpace(txt) == "" {
+			t.Fatalf("B=1 [%s] got=%q finish=%q, want non-empty stop", e.ID, txt, fin)
+		}
+		wantText[i] = txt
+	}
+
+	const nReq = 16
+	gotText := make([]string, nReq)
+	gotFinish := make([]string, nReq)
+
+	beforeWait := srv.ProfileSnapshot().Server.QueueWaitMS
+	t0 := time.Now()
+	var wg sync.WaitGroup
+	wg.Add(nReq)
+	for i := range nReq {
+		go func(idx int) {
+			defer wg.Done()
+			gotText[idx], gotFinish[idx] = postCompletionWithMax(t, ts.URL, base[idx%len(base)].Prompt, 256, true)
+		}(i)
+	}
+	wg.Wait()
+	wallMS := float64(time.Since(t0).Microseconds()) / 1000.0
+
+	for i := range nReq {
+		want := wantText[i%len(base)]
+		if gotFinish[i] != "stop" || gotText[i] != want {
+			t.Fatalf("[%d/%s] got=%q finish=%q, want=%q stop", i, base[i%len(base)].ID, gotText[i], gotFinish[i], want)
+		}
+	}
+	prof := srv.ProfileSnapshot()
+	queueWaitDelta := prof.Server.QueueWaitMS - beforeWait
+	t.Logf("[SERVER_16WAY] model=0.8b req=%d wall_ms=%.2f queue_wait_ms=%.2f cancelled=%d",
+		nReq, wallMS, queueWaitDelta, prof.Server.Cancelled)
 }

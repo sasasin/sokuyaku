@@ -40,6 +40,7 @@ type Pipelines struct {
 	coopMatMulQ6K128x128    *vk.ComputePipeline
 	coopMMVQQ4K             *vk.ComputePipeline
 	coopMMVQQ6K             *vk.ComputePipeline
+	coopMMVQGateUpSwiGLUQ4K *vk.ComputePipeline
 	flashAttnPrefill        *vk.ComputePipeline
 	repackQ4KSoA            *vk.ComputePipeline
 	repackQ6KSoA            *vk.ComputePipeline
@@ -328,6 +329,13 @@ func initPipelinesPrefill(ctx *vk.Context, p *Pipelines) error {
 	ctx.SetPipelineName(p.coopMMVQQ6K, "coop_mmvq_q6k")
 	p.named = append(p.named, p.coopMMVQQ6K)
 
+	if p.coopMMVQGateUpSwiGLUQ4K, err = ctx.CreateComputePipeline(spirv.BuildCoopMMVQGateUpSwiGLUQ4K(), uint32(unsafe.Sizeof(cmPC)), 32); err != nil {
+		return fmt.Errorf("create coop_mmvq_gate_up_swiglu_q4k: %w", err)
+	}
+	p.coopMMVQGateUpSwiGLUQ4K.Name = "coop_mmvq_gate_up_swiglu_q4k"
+	ctx.SetPipelineName(p.coopMMVQGateUpSwiGLUQ4K, "coop_mmvq_gate_up_swiglu_q4k")
+	p.named = append(p.named, p.coopMMVQGateUpSwiGLUQ4K)
+
 	var faPC spirv.FlashAttnPrefillPC
 	if p.flashAttnPrefill, err = ctx.CreateComputePipeline(spirv.BuildFlashAttnPrefill(), uint32(unsafe.Sizeof(faPC)), 32); err != nil {
 		return fmt.Errorf("create flash_attn_prefill: %w", err)
@@ -395,6 +403,7 @@ func (p *Pipelines) Close() {
 	p.coopMatMulQ6K128x128 = nil
 	p.coopMMVQQ4K = nil
 	p.coopMMVQQ6K = nil
+	p.coopMMVQGateUpSwiGLUQ4K = nil
 	p.flashAttnPrefill = nil
 	p.repackQ4KSoA = nil
 	p.repackQ6KSoA = nil
