@@ -60,4 +60,40 @@
 
 ## 5. ベースライン計測結果（`llama-server`）
 
-（Sub 0.3 の実測完了後に記録）
+計測環境:
+- モデル: `plamo-3-translate-0.8b-Q4_K_M.gguf`（0.57 GB）
+- 参照バイナリ: `llama-server 1.2.0-dev (build 13468, commit 87a9305f0)`（`--list-devices` が `(none)` のため **CPU 推論ビルド**）
+- ホスト: `AMD Ryzen 9 3900XT 12-Core Processor` / `AMD Radeon AI PRO R9700 (gfx1201)`（`power1_cap`: `275 W` 既定維持）
+- 共通設定: `-c 16384`, `temperature=0`, `stop=["<|plamo:tag|>", "<|plamo:bos|>"]`, `stream=true`
+- コーパス・参照トークン ID・Greedy 出力: [`internal/benchdata/corpus.go`](../internal/benchdata/corpus.go) / [`internal/benchdata/golden_0.8b.json`](../internal/benchdata/golden_0.8b.json)
+
+### 起動 / ロード時間
+
+| 構成 | 起動〜`/health` 200 まで |
+| --- | ---: |
+| `-np 1` | `1980.1 ms` |
+| `-np 8` | `1769.6 ms` |
+
+### 単発（`B=1`, `-np 1`）
+
+| ケース ID | 入力トークン | 生成トークン | TTFT (ms) | 合計 (ms) | Prefill (tok/s) | Decode (tok/s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `en_ja_probe`※ | 25 (未キャッシュ 5) | 2 | 28.4 | 44.8 | 180.1 | 61.4 |
+| `en_ja_short` | 31 | 8 | 61.5 | 173.9 | 509.7 | 62.3 |
+| `en_ja_tech_code` | 59 | 42 | 91.6 | 744.7 | 648.4 | 62.8 |
+| `en_ja_medium` | 75 | 67 | 122.9 | 1175.5 | 613.9 | 62.7 |
+| `en_ja_long` | 146 | 145 | 196.0 | 2527.9 | 750.2 | 61.8 |
+| `ja_en_short` | 28 | 9 | 55.1 | 184.5 | 525.8 | 61.8 |
+| `auto_fr_ja` | 35 | 12 | 66.6 | 242.9 | 537.0 | 62.1 |
+| `auto_zh_ja` | 43 | 17 | 75.7 | 329.4 | 573.9 | 63.1 |
+
+※ `en_ja_probe` は直前のウォームアップ実行によりプレフィックス KV キャッシュがヒットした状態（`prompt_n=5`）での計測。
+
+### `sakutto` 想定 8 並列（`B=8`, `-np 8`）
+
+| 指標 | 実測値 |
+| --- | ---: |
+| 8 件合計所要時間（wall） | `4121.6 ms` |
+| 合計入力トークン / 生成トークン | `422` / `302` |
+| 集約 Decode スループット | `73.3 tok/s` |
+| 平均 TTFT / 最大 TTFT | `619.5 ms` / `632.1 ms` |
