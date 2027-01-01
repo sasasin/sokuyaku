@@ -443,3 +443,76 @@ func TestServer16ConcurrentSSE08B(t *testing.T) {
 	t.Logf("[SERVER_16WAY] model=0.8b req=%d wall_ms=%.2f queue_wait_ms=%.2f cancelled=%d",
 		nReq, wallMS, queueWaitDelta, prof.Server.Cancelled)
 }
+
+func TestSpeculativeBatchBackend16ConcurrentSSE08B(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping 16-way speculative HTTP SSE GPU test in -short mode")
+	}
+	modelPath, err := modelpath.Resolve(modelpath.Options{Size: "0.8b"})
+	if err != nil {
+		t.Skipf("0.8b model not cached: %v", err)
+	}
+	se, err := engine.LoadSpeculativeModel(
+		engine.Options{ModelPath: modelPath, MaxContext: 2048, MaxBatch: 16, EnablePrefixCache: true},
+		engine.Options{ModelPath: modelPath, MaxContext: 2048, MaxBatch: 16, EnablePrefixCache: true},
+	)
+	if err != nil {
+		t.Fatalf("LoadSpeculativeModel: %v", err)
+	}
+	defer se.Close()
+
+	sched := engine.NewSpeculativeBatchScheduler(se)
+	defer sched.Close()
+
+	srv := New(NewSpeculativeBatchBackend(sched, "0.8b"))
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	raw, err := os.ReadFile(filepath.Join("..", "benchdata", "golden_0.8b.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var g benchdata.GoldenFile
+	if err := json.Unmarshal(raw, &g); err != nil {
+		t.Fatal(err)
+	}
+	base := g.Entries[:4]
+	wantText := make([]string, len(base))
+	for i, e := range base {
+		txt, fin := postCompletionWithMax(t, ts.URL, e.Prompt, 256, true)
+		if fin != "stop" || strings.TrimSpace(txt) == "" {
+			t.Fatalf("spec B=1 [%s] got=%q finish=%q", e.ID, txt, fin)
+		}
+		wantText[i] = txt
+	}
+
+	const nReq = 16
+	gotText := make([]string, nReq)
+	gotFinish := make([]string, nReq)
+	beforeWait := srv.ProfileSnapshot().Server.QueueWaitMS
+	t0 := time.Now()
+	var wg sync.WaitGroup
+	wg.Add(nReq)
+	for i := range nReq {
+		go func(idx int) {
+			defer wg.Done()
+			gotText[idx], gotFinish[idx] = postCompletionWithMax(t, ts.URL, base[idx%len(base)].Prompt, 256, true)
+		}(i)
+	}
+	wg.Wait()
+	wallMS := float64(time.Since(t0).Microseconds()) / 1000.0
+
+	for i := range nReq {
+		want := wantText[i%len(base)]
+		if gotFinish[i] != "stop" || gotText[i] != want {
+			t.Fatalf("spec 16-way [%d/%s] got=%q finish=%q, want=%q stop", i, base[i%len(base)].ID, gotText[i], gotFinish[i], want)
+		}
+	}
+	prof := srv.ProfileSnapshot()
+	queueWaitDelta := prof.Server.QueueWaitMS - beforeWait
+	if queueWaitDelta > 1.0 {
+		t.Fatalf("expected near-zero queue_wait_ms for 16-way speculative server, got %.2f", queueWaitDelta)
+	}
+	t.Logf("[SERVER_SPEC_16WAY] model=0.8b->0.8b req=%d wall_ms=%.2f queue_wait_ms=%.2f cancelled=%d",
+		nReq, wallMS, queueWaitDelta, prof.Server.Cancelled)
+}
