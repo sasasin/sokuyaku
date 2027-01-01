@@ -35,11 +35,11 @@ func (e *Engine) useCoopMMVQ(batch uint32) bool {
 	return batch >= 4 && batch <= 16 && e.Config.EmbeddingLength >= 2560 && e.pipes.coopMMVQQ4K != nil && e.pipes.coopMMVQQ6K != nil
 }
 
-func (e *Engine) recordMatVecBatch(cb *vk.CommandBuffer, w gpuTensor, xBDA, yBDA uint64, batch uint32) error {
-	if e.useCoopMMVQ(batch) {
+func (e *Engine) recordMatVecBatch(cb *vk.CommandBuffer, w gpuTensor, xBDA, yBDA uint64, batch uint32, allowCoop bool) error {
+	if allowCoop && e.useCoopMMVQ(batch) {
 		return e.recordCoopMMVQ(cb, w, xBDA, yBDA, batch)
 	}
-	gx := (w.rows + 7) / 8
+	gx := (w.rows + 15) / 16
 	switch w.typ {
 	case gguf.TypeQ4_K:
 		pc := spirv.MatVecQ4KBatchPC{AddrW: w.bda, AddrX: xBDA, AddrY: yBDA, Rows: w.rows, Cols: w.cols, Batch: batch}
@@ -54,7 +54,7 @@ func (e *Engine) recordMatVecBatch(cb *vk.CommandBuffer, w gpuTensor, xBDA, yBDA
 	}
 }
 
-func (e *Engine) recordLayerBatch(cb *vk.CommandBuffer, lw *gpuLayer, nextNorm uint64, batch uint32) error {
+func (e *Engine) recordLayerBatch(cb *vk.CommandBuffer, lw *gpuLayer, nextNorm uint64, batch uint32, allowCoop bool) error {
 	cfg := e.Config
 	eps := float32(cfg.RMSNormEps)
 	d := uint32(cfg.EmbeddingLength)
@@ -63,8 +63,9 @@ func (e *Engine) recordLayerBatch(cb *vk.CommandBuffer, lw *gpuLayer, nextNorm u
 	nKV := uint32(cfg.HeadCountKV)
 	sc := attnScaleF32(cfg.KeyLength)
 	slotStride := uint32(lw.kvSlotBytes / 4)
+	useCoop := allowCoop && e.useCoopMMVQ(batch)
 
-	if err := e.recordMatVecBatch(cb, lw.wqkv, e.scratch.normed, e.scratch.qkv, batch); err != nil {
+	if err := e.recordMatVecBatch(cb, lw.wqkv, e.scratch.normed, e.scratch.qkv, batch, allowCoop); err != nil {
 		return err
 	}
 	e.ctx.CmdBarrierCompute(cb)
@@ -90,7 +91,7 @@ func (e *Engine) recordLayerBatch(cb *vk.CommandBuffer, lw *gpuLayer, nextNorm u
 	e.ctx.CmdBindDispatch(cb, e.pipes.attentionGQABatch, unsafe.Pointer(&attnPC), uint32(unsafe.Sizeof(attnPC)), [3]uint32{nHead, batch, 1})
 	e.ctx.CmdBarrierCompute(cb)
 
-	if err := e.recordMatVecBatch(cb, lw.wo, e.scratch.attnOut, e.scratch.projOut, batch); err != nil {
+	if err := e.recordMatVecBatch(cb, lw.wo, e.scratch.attnOut, e.scratch.projOut, batch, allowCoop); err != nil {
 		return err
 	}
 	e.ctx.CmdBarrierCompute(cb)
@@ -103,15 +104,15 @@ func (e *Engine) recordLayerBatch(cb *vk.CommandBuffer, lw *gpuLayer, nextNorm u
 	e.ctx.CmdBindDispatch(cb, e.pipes.postNormAddRMSNormBatch, unsafe.Pointer(&postPC), uint32(unsafe.Sizeof(postPC)), [3]uint32{1, batch, 1})
 	e.ctx.CmdBarrierCompute(cb)
 
-	if !e.useCoopMMVQ(batch) && lw.ffnUp.typ == gguf.TypeQ4_K {
+	if !useCoop && lw.ffnUp.typ == gguf.TypeQ4_K {
 		guPC := spirv.GateUpSwiGLUQ4KBatchPC{
 			AddrW: lw.ffnUp.bda, AddrX: e.scratch.normed, AddrOut: e.scratch.ffnAct,
 			DFF: dFF, Cols: lw.ffnUp.cols, Batch: batch,
 		}
-		e.ctx.CmdBindDispatch(cb, e.pipes.gateUpSwiGLUQ4KBatch, unsafe.Pointer(&guPC), uint32(unsafe.Sizeof(guPC)), [3]uint32{(dFF + 3) / 4, 1, 1})
+		e.ctx.CmdBindDispatch(cb, e.pipes.gateUpSwiGLUQ4KBatch, unsafe.Pointer(&guPC), uint32(unsafe.Sizeof(guPC)), [3]uint32{(dFF + 7) / 8, 1, 1})
 		e.ctx.CmdBarrierCompute(cb)
 	} else {
-		if err := e.recordMatVecBatch(cb, lw.ffnUp, e.scratch.normed, e.scratch.ffnGU, batch); err != nil {
+		if err := e.recordMatVecBatch(cb, lw.ffnUp, e.scratch.normed, e.scratch.ffnGU, batch, allowCoop); err != nil {
 			return err
 		}
 		e.ctx.CmdBarrierCompute(cb)
@@ -121,7 +122,7 @@ func (e *Engine) recordLayerBatch(cb *vk.CommandBuffer, lw *gpuLayer, nextNorm u
 		e.ctx.CmdBarrierCompute(cb)
 	}
 
-	if err := e.recordMatVecBatch(cb, lw.ffnDown, e.scratch.ffnAct, e.scratch.projOut, batch); err != nil {
+	if err := e.recordMatVecBatch(cb, lw.ffnDown, e.scratch.ffnAct, e.scratch.projOut, batch, allowCoop); err != nil {
 		return err
 	}
 	e.ctx.CmdBarrierCompute(cb)
@@ -154,9 +155,9 @@ func (e *Engine) validateBatchItems(items []BatchItem) error {
 	return nil
 }
 
-func (e *Engine) recordBatchHead(cb *vk.CommandBuffer, batch uint32, wantLogits bool) error {
+func (e *Engine) recordBatchHead(cb *vk.CommandBuffer, batch uint32, wantLogits, allowCoop bool) error {
 	vocab := uint32(e.Config.VocabSize)
-	if err := e.recordMatVecBatch(cb, e.output, e.scratch.normed, e.scratch.logits, batch); err != nil {
+	if err := e.recordMatVecBatch(cb, e.output, e.scratch.normed, e.scratch.logits, batch, allowCoop); err != nil {
 		return err
 	}
 	e.ctx.CmdBarrierCompute(cb)
@@ -189,7 +190,7 @@ func (e *Engine) fillBatchMeta(items []BatchItem) uint32 {
 	return uint32(len(items))
 }
 
-func (e *Engine) recordBatchLayers(cb *vk.CommandBuffer, batch uint32) error {
+func (e *Engine) recordBatchLayers(cb *vk.CommandBuffer, batch uint32, allowCoop bool) error {
 	d := uint32(e.Config.EmbeddingLength)
 	eps := float32(e.Config.RMSNormEps)
 	embPC := spirv.EmbedQ4KBatchPC{AddrW: e.tokEmbd.bda, AddrOut: e.scratch.h, AddrMeta: e.scratch.meta, Cols: d}
@@ -205,29 +206,33 @@ func (e *Engine) recordBatchLayers(cb *vk.CommandBuffer, batch uint32) error {
 		if i+1 < len(e.layers) {
 			nextNorm = e.layers[i+1].attnNorm
 		}
-		if err := e.recordLayerBatch(cb, &e.layers[i], nextNorm, batch); err != nil {
+		if err := e.recordLayerBatch(cb, &e.layers[i], nextNorm, batch, allowCoop); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (e *Engine) recordBatchGraph(cb *vk.CommandBuffer, batch uint32, wantLogits, needArgmax bool) error {
+func (e *Engine) recordBatchGraph(cb *vk.CommandBuffer, batch uint32, wantLogits, needArgmax, allowCoop bool) error {
 	metaOff := e.scratch.meta - e.scratch.buf.BDA
 	e.ctx.CmdCopyBuffer(cb, e.scratch.hostMeta, 0, e.scratch.buf, metaOff, uint64(batch)*16)
 	e.ctx.CmdBarrierAll(cb)
 
-	if err := e.recordBatchLayers(cb, batch); err != nil {
+	if err := e.recordBatchLayers(cb, batch, allowCoop); err != nil {
 		return err
 	}
 	if needArgmax || wantLogits {
-		return e.recordBatchHead(cb, batch, wantLogits)
+		return e.recordBatchHead(cb, batch, wantLogits, allowCoop)
 	}
 	return nil
 }
 
-func (e *Engine) getOrRecordDecodeBatchCB(batch uint32) (*vk.CommandBuffer, error) {
-	if cb := e.decodeBatchCB[batch]; cb != nil {
+func (e *Engine) getOrRecordBatchCB(batch uint32, allowCoop bool) (*vk.CommandBuffer, error) {
+	cache := &e.decodeBatchCB
+	if !allowCoop {
+		cache = &e.verifyBatchCB
+	}
+	if cb := cache[batch]; cb != nil {
 		return cb, nil
 	}
 	cb, err := e.ctx.AllocCommandBuffer(e.pool)
@@ -237,13 +242,13 @@ func (e *Engine) getOrRecordDecodeBatchCB(batch uint32) (*vk.CommandBuffer, erro
 	if err := e.ctx.BeginCmd(cb, 0); err != nil {
 		return nil, err
 	}
-	if err := e.recordBatchGraph(cb, batch, false, true); err != nil {
+	if err := e.recordBatchGraph(cb, batch, false, true, allowCoop); err != nil {
 		return nil, err
 	}
 	if err := e.ctx.EndCmd(cb); err != nil {
 		return nil, err
 	}
-	e.decodeBatchCB[batch] = cb
+	cache[batch] = cb
 	return cb, nil
 }
 
@@ -253,10 +258,10 @@ func (e *Engine) ForwardBatchStepEx(items []BatchItem, wantLogits bool, needArgm
 	if err := e.validateBatchItems(items); err != nil {
 		return nil, err
 	}
-	return e.executeBatchStep(items, wantLogits, needArgmax)
+	return e.executeBatchStep(items, wantLogits, needArgmax, true)
 }
 
-func (e *Engine) executeBatchStep(items []BatchItem, wantLogits bool, needArgmax bool) ([]int32, error) {
+func (e *Engine) executeBatchStep(items []BatchItem, wantLogits, needArgmax, allowCoop bool) ([]int32, error) {
 	if len(items) == 1 && items[0].Slot == 0 {
 		tok, err := e.ForwardStepEx(items[0].Token, items[0].Pos, wantLogits, needArgmax)
 		if err != nil {
@@ -267,7 +272,7 @@ func (e *Engine) executeBatchStep(items []BatchItem, wantLogits bool, needArgmax
 
 	batch := e.fillBatchMeta(items)
 	if e.gpuProf == nil && !wantLogits && needArgmax && len(items) >= 2 {
-		cb, err := e.getOrRecordDecodeBatchCB(batch)
+		cb, err := e.getOrRecordBatchCB(batch, allowCoop)
 		if err != nil {
 			return nil, err
 		}
@@ -288,7 +293,7 @@ func (e *Engine) executeBatchStep(items []BatchItem, wantLogits bool, needArgmax
 	if e.gpuProf != nil {
 		e.gpuProf.BeginCB(cb, "batch_step")
 	}
-	if err := e.recordBatchGraph(cb, batch, wantLogits, needArgmax); err != nil {
+	if err := e.recordBatchGraph(cb, batch, wantLogits, needArgmax, allowCoop); err != nil {
 		return nil, err
 	}
 	if err := e.finishBatchCB(cb); err != nil {

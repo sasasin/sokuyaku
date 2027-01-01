@@ -35,6 +35,7 @@ const (
 	OpShiftRightLogical         uint16 = 194
 	OpShiftLeftLogical          uint16 = 196
 	OpBitwiseOr                 uint16 = 197
+	OpBitwiseXor                uint16 = 198
 	OpBitwiseAnd                uint16 = 199
 	OpControlBarrier            uint16 = 224
 	OpGroupNonUniformShuffleXor uint16 = 346
@@ -527,6 +528,7 @@ func (kb *KernelBuilder) ShrU64(a, b uint32) uint32 {
 }
 func (kb *KernelBuilder) BitAnd(a, b uint32) uint32 { return kb.BinOp(OpBitwiseAnd, kb.TU32, a, b) }
 func (kb *KernelBuilder) BitOr(a, b uint32) uint32  { return kb.BinOp(OpBitwiseOr, kb.TU32, a, b) }
+func (kb *KernelBuilder) BitXor(a, b uint32) uint32 { return kb.BinOp(OpBitwiseXor, kb.TU32, a, b) }
 func (kb *KernelBuilder) BitOrU64(a, b uint32) uint32 {
 	return kb.BinOp(OpBitwiseOr, kb.TU64, a, b)
 }
@@ -816,6 +818,31 @@ func (kb *KernelBuilder) LoadSharedF32(smemVar, ptrElemT, idx uint32) uint32 {
 	kb.M.Op(OpAccessChain, ptrElemT, p, smemVar, idx)
 	v := kb.M.NewID()
 	kb.M.Op(OpLoad, kb.TF32, v, p, MemAccessNonPrivatePointer)
+	return v
+}
+
+// DeclareWorkgroupVec4F32 declares a workgroup-shared vec4<f32> array of length n and returns (varID, ptrElemType).
+func (kb *KernelBuilder) DeclareWorkgroupVec4F32(n uint32) (uint32, uint32) {
+	cLen := kb.M.ConstantU32(kb.TU32, n)
+	tArr := kb.M.TypeArray(kb.TVec4F32, cLen)
+	tPtrArr := kb.M.TypePointer(StorageWorkgroup, tArr)
+	tPtrElem := kb.M.TypePointer(StorageWorkgroup, kb.TVec4F32)
+	v := kb.M.GlobalVar(tPtrArr, StorageWorkgroup)
+	kb.IfaceVars = append(kb.IfaceVars, v)
+	return v, tPtrElem
+}
+
+func (kb *KernelBuilder) StoreSharedVec4F32(smemVar, ptrElemT, idx, val uint32) {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, ptrElemT, p, smemVar, idx)
+	kb.M.Op(OpStore, p, val, MemAccessNonPrivatePointer)
+}
+
+func (kb *KernelBuilder) LoadSharedVec4F32(smemVar, ptrElemT, idx uint32) uint32 {
+	p := kb.M.NewID()
+	kb.M.Op(OpAccessChain, ptrElemT, p, smemVar, idx)
+	v := kb.M.NewID()
+	kb.M.Op(OpLoad, kb.TVec4F32, v, p, MemAccessNonPrivatePointer)
 	return v
 }
 
