@@ -284,11 +284,7 @@ func TestDeadcodeScannersSynthetic(t *testing.T) {
 }
 
 func TestDeadcodeSpirvBuilders(t *testing.T) {
-	root := filepath.Join("..", "..")
-	if _, err := os.Stat(filepath.Join(root, "internal", "spirv")); os.IsNotExist(err) {
-		t.Skip("internal/spirv not created yet")
-	}
-	violations, err := findDeadSpirvBuilders(root)
+	violations, err := findDeadSpirvBuilders(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -298,11 +294,7 @@ func TestDeadcodeSpirvBuilders(t *testing.T) {
 }
 
 func TestDeadcodePipelineFields(t *testing.T) {
-	root := filepath.Join("..", "..")
-	if _, err := os.Stat(filepath.Join(root, "internal", "engine")); os.IsNotExist(err) {
-		t.Skip("internal/engine not created yet")
-	}
-	violations, err := findUnusedPipelineFields(root)
+	violations, err := findUnusedPipelineFields(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatal(err)
 	}

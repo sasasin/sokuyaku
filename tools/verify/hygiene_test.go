@@ -28,7 +28,11 @@ var bannedLegacyTerms = []string{
 }
 
 // allowedProdEnvVars enumerates every os.Getenv("<KEY>") allowed in non-test Go code.
-var allowedProdEnvVars = map[string]string{}
+var allowedProdEnvVars = map[string]string{
+	"SOKUYAKU_MODEL_DIR": "Directory containing Q4_K_M GGUF model files",
+	"SOKUYAKU_GPU":       "Vulkan GPU index or name substring override",
+	"HF_HOME":            "Hugging Face cache base directory",
+}
 
 var reLocalPath = regexp.MustCompile(`(?:/home/[A-Za-z0-9_.-]+|/Users/[A-Za-z0-9_.-]+|/mnt/[A-Za-z0-9_.-]+)`)
 

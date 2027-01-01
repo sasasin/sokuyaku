@@ -26,22 +26,21 @@ func cmdGate(args []string) int {
 	if envCheck {
 		steps = append([]stepSpec{
 			{name: "env_fingerprint", args: []string{"sh", "-c", "go version && (command -v spirv-val >/dev/null 2>&1 && spirv-val --version | head -n 1 || echo spirv-val=missing) && (ldconfig -p 2>/dev/null | grep -m1 libvulkan.so.1 || echo libvulkan=unknown)"}},
+			{name: "env_doctor", args: []string{"go", "run", "./cmd/sokuyaku", "doctor", "--record-env"}},
 		}, steps...)
-		if _, err := os.Stat(filepath.Join("internal", "vk")); err == nil {
-			steps = append(steps, stepSpec{name: "vk", args: []string{"go", "test", "-v", "-count=1", "./internal/vk/..."}})
-		}
-		if _, err := os.Stat(filepath.Join("internal", "spirv")); err == nil {
-			steps = append(steps, stepSpec{name: "spirv", args: []string{"go", "test", "-v", "-count=1", "./internal/spirv/..."}})
-		}
+		steps = append(steps,
+			stepSpec{name: "vk", args: []string{"go", "test", "-v", "-count=1", "./internal/vk/..."}},
+			stepSpec{name: "spirv", args: []string{"go", "test", "-v", "-count=1", "./internal/spirv/..."}},
+			stepSpec{name: "gguf", args: []string{"go", "test", "-v", "-count=1", "./internal/gguf/..."}},
+		)
 		return runSteps("gate-env-check", false, steps)
 	}
 	if !fast {
-		if _, err := os.Stat(filepath.Join("internal", "vk")); err == nil {
-			steps = append(steps, stepSpec{name: "vk", args: []string{"go", "test", "-v", "-count=1", "./internal/vk/..."}})
-		}
-		if _, err := os.Stat(filepath.Join("internal", "spirv")); err == nil {
-			steps = append(steps, stepSpec{name: "spirv", args: []string{"go", "test", "-v", "-count=1", "./internal/spirv/..."}})
-		}
+		steps = append(steps,
+			stepSpec{name: "vk", args: []string{"go", "test", "-v", "-count=1", "./internal/vk/..."}},
+			stepSpec{name: "spirv", args: []string{"go", "test", "-v", "-count=1", "./internal/spirv/..."}},
+			stepSpec{name: "gguf", args: []string{"go", "test", "-v", "-count=1", "./internal/gguf/..."}},
+		)
 	}
 	mode := "gate"
 	if fast {
