@@ -70,10 +70,18 @@ func LoadSpeculativeModel(targetOpts, draftOpts Options) (*SpeculativeEngine, er
 		targetOpts.MaxBatch = 1
 	}
 	if targetOpts.MaxVerify <= 1 {
-		targetOpts.MaxVerify = maxFP32Batch
+		if targetOpts.MaxBatch > 1 {
+			targetOpts.MaxVerify = max(maxFP32Batch, min(targetOpts.MaxBatch*6, MaxVerifyBatchLimit))
+		} else {
+			targetOpts.MaxVerify = maxFP32Batch
+		}
 	}
-	draftOpts.MaxBatch = 1
-	draftOpts.MaxVerify = 1
+	if draftOpts.MaxBatch <= 0 {
+		draftOpts.MaxBatch = targetOpts.MaxBatch
+	}
+	if draftOpts.MaxVerify <= 1 {
+		draftOpts.MaxVerify = 1
+	}
 	if draftOpts.MaxContext <= 0 {
 		draftOpts.MaxContext = targetOpts.MaxContext
 	}
@@ -132,6 +140,8 @@ func (s *SpeculativeEngine) LoadProfile() profile.LoadProfile {
 		WeightUploadMS:   tp.WeightUploadMS + dp.WeightUploadMS,
 		PipelineBuildMS:  tp.PipelineBuildMS + dp.PipelineBuildMS,
 		ModelBytes:       tp.ModelBytes + dp.ModelBytes,
+		EffectiveCtx:     tp.EffectiveCtx,
+		KVBytes:          tp.KVBytes + dp.KVBytes,
 	}
 }
 

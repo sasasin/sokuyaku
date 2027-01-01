@@ -19,6 +19,9 @@ const MaxBatchLimit = 64
 // MaxVerifyLimit is the maximum batch width supported by strict FP32 batched verification kernels.
 const MaxVerifyLimit = 8
 
+// MaxVerifyBatchLimit is the maximum total token count supported by multi-slot ForwardVerifyBatch.
+const MaxVerifyBatchLimit = 128
+
 // maxFP32Batch mirrors MaxVerifyLimit for FP32 batched matvec kernel limits.
 const maxFP32Batch = MaxVerifyLimit
 
@@ -224,15 +227,15 @@ func LoadModel(opts Options) (*Engine, error) {
 	if maxVerify <= 0 {
 		maxVerify = min(maxBatch, maxFP32Batch)
 	}
-	if maxVerify > maxFP32Batch {
-		return nil, fmt.Errorf("max verify %d exceeds limit %d", maxVerify, maxFP32Batch)
+	if maxVerify > MaxVerifyBatchLimit {
+		return nil, fmt.Errorf("max verify %d exceeds limit %d", maxVerify, MaxVerifyBatchLimit)
 	}
 	e := &Engine{
 		MaxCtx:        opts.MaxContext,
 		MaxBatch:      maxBatch,
 		MaxVerify:     maxVerify,
 		Tokenizer:     opts.Tokenizer,
-		decodeBatchCB: make([]*vk.CommandBuffer, maxBatch+1),
+		decodeBatchCB: make([]*vk.CommandBuffer, max(maxBatch, maxVerify)+1),
 	}
 	e.loadProf.EffectiveCtx = opts.MaxContext
 	t0 := time.Now()
@@ -323,11 +326,12 @@ func (e *Engine) initLoadGPU(opts Options, gf *gguf.File) error {
 	if e.pipes, err = NewPipelines(e.ctx); err != nil {
 		return err
 	}
-	if e.MaxBatch > maxFP32Batch && (e.pipes.coopMMVQQ4K == nil || e.pipes.coopMMVQQ6K == nil) {
-		return fmt.Errorf("max batch %d requires cooperative matrix MMVQ pipelines", e.MaxBatch)
+	maxEff := max(e.MaxBatch, e.MaxVerify)
+	if maxEff > maxFP32Batch && (e.pipes.coopMMVQQ4K == nil || e.pipes.coopMMVQQ6K == nil) {
+		return fmt.Errorf("max batch/verify %d requires cooperative matrix MMVQ pipelines", maxEff)
 	}
-	if e.MaxBatch > 16 && (e.pipes.coopMatMulQ4K == nil || e.pipes.coopMatMulQ6K == nil) {
-		return fmt.Errorf("max batch %d requires cooperative matrix GEMM pipelines", e.MaxBatch)
+	if maxEff > 16 && (e.pipes.coopMatMulQ4K == nil || e.pipes.coopMatMulQ6K == nil) {
+		return fmt.Errorf("max batch/verify %d requires cooperative matrix GEMM pipelines", maxEff)
 	}
 	e.loadProf.PipelineBuildMS = float64(time.Since(tPipe).Microseconds()) / 1000.0
 

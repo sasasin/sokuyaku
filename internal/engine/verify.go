@@ -49,6 +49,46 @@ func (e *Engine) VerifyLogits(idx int) []float32 {
 	return e.scratch.logitsPtr[start : start+vocab]
 }
 
+func (e *Engine) validateVerifyBatchArgs(items []BatchItem) error {
+	maxT := min(e.MaxVerify, MaxVerifyBatchLimit)
+	if len(items) == 0 || len(items) > maxT {
+		return fmt.Errorf("verify batch length %d out of range [1, %d]", len(items), maxT)
+	}
+	var seen map[uint64]struct{}
+	if len(items) > 1 {
+		seen = make(map[uint64]struct{}, len(items))
+	}
+	for i, it := range items {
+		if it.Pos < 0 || it.Pos >= e.MaxCtx {
+			return fmt.Errorf("verifyBatch[%d] pos %d out of range [0, %d)", i, it.Pos, e.MaxCtx)
+		}
+		if it.Token < 0 || int(it.Token) >= e.Config.VocabSize {
+			return fmt.Errorf("verifyBatch[%d] token %d out of vocab [0, %d)", i, it.Token, e.Config.VocabSize)
+		}
+		if it.Slot < 0 || it.Slot >= e.MaxBatch {
+			return fmt.Errorf("verifyBatch[%d] slot %d out of range [0, %d)", i, it.Slot, e.MaxBatch)
+		}
+		if seen != nil {
+			key := (uint64(it.Slot) << 32) | uint64(it.Pos)
+			if _, dup := seen[key]; dup {
+				return fmt.Errorf("verifyBatch[%d] duplicate (slot=%d, pos=%d)", i, it.Slot, it.Pos)
+			}
+			seen[key] = struct{}{}
+		}
+	}
+	return nil
+}
+
+// ForwardVerifyBatch verifies ragged multi-slot draft sequences in one GPU dispatch
+// and returns argmax predictions for every position.
+// Duplicate (Slot, Pos) pairs are rejected so KV writes remain race-free.
+func (e *Engine) ForwardVerifyBatch(items []BatchItem, wantLogits bool) ([]int32, error) {
+	if err := e.validateVerifyBatchArgs(items); err != nil {
+		return nil, err
+	}
+	return e.executeBatchStep(items, wantLogits, true, true)
+}
+
 // RollbackKV validates and marks KV cache positions >= validLen in slot as discarded.
 // Rejected draft entries are never referenced by attention (strict t <= pos mask) and are
 // safely overwritten by subsequent writes, making rollback O(1) with zero GPU transfers.
