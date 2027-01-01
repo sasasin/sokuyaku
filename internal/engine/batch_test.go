@@ -189,7 +189,7 @@ func TestChunkedPrefillMixedExactMatch08B(t *testing.T) {
 	defer eng.Close()
 
 	g := loadGolden08B(t)
-	longPrompt := makeRepeatedPrompt(g.Entries[4].TokenIDs, 600)
+	longPrompt := makeRepeatedPrompt(g.Entries[4].TokenIDs, 1200)
 	prompts := [][]int32{
 		g.Entries[1].TokenIDs,
 		g.Entries[4].TokenIDs,
@@ -256,7 +256,7 @@ func TestChunkedPrefillMixedExactMatch08B(t *testing.T) {
 			t.Fatalf("mixed [%d] mismatch vs B=1:\n  got =%v\n  want=%v", i, resCh[i].Tokens, want[i])
 		}
 	}
-	t.Logf("chunked prefill mixed exact match across %d concurrent requests (including 600-tok > prefillMaxT)", len(prompts))
+	t.Logf("chunked prefill mixed exact match across %d concurrent requests (including 1200-tok > prefillMaxT)", len(prompts))
 }
 
 func TestBatchSchedulerCancellation(t *testing.T) {
