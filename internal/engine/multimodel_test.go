@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"math"
 	"os"
 	"slices"
 	"strings"
@@ -12,6 +13,53 @@ import (
 	"github.com/sasasin/sokuyaku/internal/modelpath"
 	"github.com/sasasin/sokuyaku/internal/pfml3"
 )
+
+func verifyModelPrefillParity(t *testing.T, eng *Engine, size string, base []int32) {
+	t.Helper()
+	if !eng.HasCoopMat() {
+		return
+	}
+	prompt512 := makeRepeatedPrompt(base, 512)
+	wantTop, err := eng.ForwardPrefill(prompt512, 0, 0, true, true)
+	if err != nil {
+		t.Fatalf("%s ForwardPrefill(512): %v", size, err)
+	}
+	gotLogits := append([]float32(nil), eng.LastLogits()...)
+
+	var refTop int32
+	for pos, tok := range prompt512 {
+		refTop, err = eng.ForwardStep(tok, pos, pos == len(prompt512)-1)
+		if err != nil {
+			t.Fatalf("%s ForwardStep(512, pos=%d): %v", size, pos, err)
+		}
+	}
+	cos := cosineSim(eng.LastLogits(), gotLogits)
+	t.Logf("[PREFILL_PARITY] model=%s len=512 cos=%.8f prefill_top=%d step_top=%d", size, cos, wantTop, refTop)
+	if cos < 0.9995 {
+		t.Fatalf("%s prefill(512) cosine similarity %.8f < 0.9995", size, cos)
+	}
+	if wantTop != refTop {
+		t.Fatalf("%s prefill(512) argmax mismatch: prefill=%d step=%d", size, wantTop, refTop)
+	}
+
+	prompt4096 := makeRepeatedPrompt(base, 4096)
+	t0 := time.Now()
+	top4096, err := eng.ForwardPrefill(prompt4096, 0, 0, true, true)
+	if err != nil {
+		t.Fatalf("%s ForwardPrefill(4096): %v", size, err)
+	}
+	ms := float64(time.Since(t0).Microseconds()) / 1000.0
+	for i, v := range eng.LastLogits() {
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			t.Fatalf("%s ForwardPrefill(4096) non-finite logit at %d: %v", size, i, v)
+		}
+	}
+	tps := 0.0
+	if ms > 0 {
+		tps = 4096.0 * 1000.0 / ms
+	}
+	t.Logf("[PREFILL_4096] model=%s top=%d ms=%.2f prefill_4096_tps=%.2f", size, top4096, ms, tps)
+}
 
 func runModelFullGate(t *testing.T, size string) {
 	t.Helper()
@@ -42,6 +90,7 @@ func runModelFullGate(t *testing.T, size string) {
 		t.Fatalf("warmup(%s): %v", size, err)
 	}
 
+	verifyModelPrefillParity(t, eng, size, longCase.TokenIDs)
 	// B=1 quality & perf on en_ja_long
 	resLong, err := eng.Generate(context.Background(), GenerateRequest{PromptIDs: longCase.TokenIDs, MaxTokens: 160})
 	if err != nil {
