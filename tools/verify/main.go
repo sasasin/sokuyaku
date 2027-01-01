@@ -70,9 +70,13 @@ func cmdGate(args []string) int {
 
 func cmdBench(args []string) int {
 	prof := false
+	all := false
 	for _, arg := range args {
-		if arg == "--prof" {
+		switch arg {
+		case "--prof":
 			prof = true
+		case "--all":
+			all = true
 		}
 	}
 	env := []string{"SOKUYAKU_GPUPROF=0"}
@@ -80,9 +84,18 @@ func cmdBench(args []string) int {
 	if prof {
 		mode = "bench-prof"
 		env = []string{"SOKUYAKU_GPUPROF=1"}
+	} else if all {
+		mode = "bench-all"
+	}
+	runPat := "TestBench08B"
+	if all {
+		runPat = "^TestBench(08B|2B|8B)$"
 	}
 	steps := []stepSpec{
-		{name: "bench_08b", args: []string{"go", "test", "-v", "-count=1", "-run", "TestBench08B", "./internal/engine/..."}, env: env},
+		{name: "bench_08b", args: []string{"go", "test", "-v", "-count=1", "-run", runPat, "./internal/engine/..."}, env: env},
+	}
+	if all {
+		steps[0].name = "bench_all"
 	}
 	if strings.EqualFold(mode, "bench-prof") {
 		steps[0].env = append([]string{"SOKUYAKU_GPUPROF=1"}, env...)
@@ -111,7 +124,7 @@ func cmdReport(args []string) int {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: go run ./tools/verify <gate [--fast | --env-check | --full] | bench [--prof] | report [--diff BASE CUR]>")
+	fmt.Fprintln(os.Stderr, "usage: go run ./tools/verify <gate [--fast | --env-check | --full] | bench [--prof] [--all] | report [--diff BASE CUR]>")
 }
 
 func main() {
