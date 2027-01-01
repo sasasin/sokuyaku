@@ -198,6 +198,19 @@ func (s *BatchScheduler) initAdmitted(r *schedReq) {
 	}
 }
 
+func popMinSlot(free []int) (int, []int) {
+	minIdx := 0
+	for i := 1; i < len(free); i++ {
+		if free[i] < free[minIdx] {
+			minIdx = i
+		}
+	}
+	slot := free[minIdx]
+	last := len(free) - 1
+	free[minIdx] = free[last]
+	return slot, free[:last]
+}
+
 func (s *BatchScheduler) pruneAndAdmit(active []*schedReq) ([]*schedReq, bool) {
 	kept := active[:0]
 	for _, r := range active {
@@ -234,9 +247,7 @@ func (s *BatchScheduler) pruneAndAdmit(active []*schedReq) ([]*schedReq, bool) {
 			s.finishReq(r, r.ctx.Err())
 			continue
 		}
-		n := len(s.freeSlots)
-		r.slot = s.freeSlots[n-1]
-		s.freeSlots = s.freeSlots[:n-1]
+		r.slot, s.freeSlots = popMinSlot(s.freeSlots)
 		r.tStart = time.Now()
 		admitted = append(admitted, r)
 	}

@@ -534,3 +534,58 @@ func TestBatch1vsBatch32And64ExactMatch(t *testing.T) {
 		}
 	}
 }
+
+func TestPopMinSlot(t *testing.T) {
+	free := []int{3, 1, 2, 0}
+	var got []int
+	for len(free) > 0 {
+		var slot int
+		slot, free = popMinSlot(free)
+		got = append(got, slot)
+	}
+	want := []int{0, 1, 2, 3}
+	if !slices.Equal(got, want) {
+		t.Fatalf("popMinSlot order mismatch: got=%v want=%v", got, want)
+	}
+}
+
+func TestNonZeroSlotB1CachedCBParity08B(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping GPU non-zero-slot B=1 CB cache test in -short mode")
+	}
+	modelPath, err := modelpath.Resolve(modelpath.Options{Size: "0.8b"})
+	if err != nil {
+		t.Skipf("0.8b model not cached: %v", err)
+	}
+	eng, err := LoadModel(Options{ModelPath: modelPath, MaxContext: 256, MaxBatch: 4})
+	if err != nil {
+		t.Fatalf("LoadModel: %v", err)
+	}
+	defer eng.Close()
+
+	prompt := loadGolden08B(t).Entries[4].TokenIDs
+	want, err := eng.Generate(context.Background(), GenerateRequest{PromptIDs: prompt, MaxTokens: 16})
+	if err != nil {
+		t.Fatalf("slot=0 Generate: %v", err)
+	}
+	firstTok, err := eng.ForwardPrefill(prompt, 0, 2, false, true)
+	if err != nil {
+		t.Fatalf("slot=2 ForwardPrefill: %v", err)
+	}
+	got := []int32{firstTok}
+	tok := firstTok
+	for step := range 15 {
+		next, err := eng.ForwardBatchStepEx([]BatchItem{{Token: tok, Pos: len(prompt) + step, Slot: 2}}, false, true)
+		if err != nil {
+			t.Fatalf("slot=2 B=1 step %d: %v", step, err)
+		}
+		tok = next[0]
+		got = append(got, tok)
+	}
+	if !slices.Equal(got, want.Tokens) {
+		t.Fatalf("slot=2 cached B=1 mismatch vs slot=0:\n  got =%v\n  want=%v", got, want.Tokens)
+	}
+	if eng.decodeBatchCB[1] == nil {
+		t.Fatal("expected decodeBatchCB[1] to be cached for non-zero-slot B=1 step")
+	}
+}
