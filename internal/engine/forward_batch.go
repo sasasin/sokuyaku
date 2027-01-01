@@ -120,7 +120,7 @@ func (e *Engine) recordLayerBatch(cb *vk.CommandBuffer, lw *gpuLayer, nextNorm u
 	e.ctx.CmdBarrierCompute(cb)
 
 	switch {
-	case useCoop && lw.ffnUp.typ == gguf.TypeQ4_K && e.pipes.coopMMVQGateUpSwiGLUQ4K != nil:
+	case useCoop && dFF >= 16384 && lw.ffnUp.typ == gguf.TypeQ4_K && e.pipes.coopMMVQGateUpSwiGLUQ4K != nil:
 		pc := spirv.CoopMatMulPC{AddrW: lw.ffnUp.bda, AddrX: e.scratch.normed, AddrY: e.scratch.ffnAct, Rows: dFF, Cols: lw.ffnUp.cols, BatchT: batch}
 		e.ctx.CmdBindDispatch(cb, e.pipes.coopMMVQGateUpSwiGLUQ4K, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), [3]uint32{(dFF + 63) / 64, 1, 1})
 		e.ctx.CmdBarrierCompute(cb)
