@@ -9,13 +9,28 @@ import (
 	"github.com/sasasin/sokuyaku/internal/vk"
 )
 
+func (e *Engine) useCoop128(batchT uint32) bool {
+	if e.pipes.coopMatMulQ4K128x128 == nil || e.pipes.coopMatMulQ6K128x128 == nil {
+		return false
+	}
+	// Smaller hidden sizes need more M-tiles before 128x128 saturates 64 CUs.
+	switch {
+	case e.Config.EmbeddingLength <= 1536:
+		return batchT > 320
+	case e.Config.EmbeddingLength <= 2560:
+		return batchT >= 192
+	default:
+		return batchT >= 128
+	}
+}
+
 func (e *Engine) recordCoopMatMul(cb *vk.CommandBuffer, w gpuTensor, xBDA, yBDA uint64, batchT uint32) error {
 	if batchT <= 16 && e.pipes.coopMMVQQ4K != nil && e.pipes.coopMMVQQ6K != nil {
 		return e.recordCoopMMVQ(cb, w, xBDA, yBDA, batchT)
 	}
 	gx := (w.rows + 63) / 64
 	pc := spirv.CoopMatMulPC{AddrW: w.bda, AddrX: xBDA, AddrY: yBDA, Rows: w.rows, Cols: w.cols, BatchT: batchT}
-	use128 := batchT >= 128 && e.pipes.coopMatMulQ4K128x128 != nil && e.pipes.coopMatMulQ6K128x128 != nil
+	use128 := e.useCoop128(batchT)
 	gy := (batchT + 63) / 64
 	if use128 {
 		gx = (w.rows + 127) / 128
