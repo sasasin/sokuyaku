@@ -66,6 +66,7 @@ type Engine struct {
 	cb            *vk.CommandBuffer
 	decodeCB      *vk.CommandBuffer
 	decodeBatchCB [MaxBatchLimit + 1]*vk.CommandBuffer
+	verifyBatchCB [MaxBatchLimit + 1]*vk.CommandBuffer
 	weights       *vk.Buffer
 	kvBuf         *vk.Buffer
 	scratch       scratchBuffers

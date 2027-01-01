@@ -34,30 +34,89 @@ type GateUpSwiGLUQ4KBatchPC struct {
 }
 
 type matVecBatchArgs struct {
-	xBuf, yF32, row0, row1, cols, batch, lane uint32
+	xBuf, yF32, smemX, smemPtr, row0, row1, outRow0, outRow1, cols, batch, lane uint32
 }
 
 const maxKernelBatch = 8
 
+const batchXTileVec4 = 256
+
+type batchLDSCtx struct {
+	smemX    uint32
+	smemPtr  uint32
+	smemOffs []uint32
+	tid      uint32
+	swizTid  uint32
+	colsV4   uint32
+	colsV4M1 uint32
+	fullLo   [4]uint32
+	fullHi   [4]uint32
+	tailLo   [4]uint32
+	tailHi   [4]uint32
+}
+
 type batchPairAccumReq struct {
-	xBuf         uint32
+	smemX        uint32
+	smemPtr      uint32
 	batch        uint32
-	xRowOffs     []uint32
-	xwBase       uint32
-	hiOff        uint32
+	smemOffs     []uint32
+	swizLo       uint32
+	swizHi       uint32
 	aAccs, bAccs []uint32
 	a0, a1       [4]uint32
 	b0, b1       [4]uint32
 }
 
-func buildClampedXRowOffs(kb *KernelBuilder, batch, colsV4 uint32, nB int) []uint32 {
-	bMax := kb.ISub(batch, kb.C1)
-	offs := make([]uint32, nB)
-	for bi := range uint32(nB) {
+func swizQ4(kb *KernelBuilder, idx uint32) uint32 {
+	return kb.BitXor(idx, kb.BitAnd(kb.Shr(idx, kb.C4), kb.C3))
+}
+
+func swizQ6(kb *KernelBuilder, idx uint32) uint32 {
+	hi := kb.BitOr(kb.BitAnd(kb.Shr(idx, kb.C3), kb.C1), kb.BitAnd(kb.Shr(idx, kb.C4), kb.C2))
+	return kb.BitXor(idx, hi)
+}
+
+func buildBatchLDSCtx(kb *KernelBuilder, a matVecBatchArgs, xOff, bLane, hiOff uint32, swiz func(*KernelBuilder, uint32) uint32) batchLDSCtx {
+	bMax := kb.ISub(a.batch, kb.C1)
+	offs := make([]uint32, maxKernelBatch)
+	for bi := range uint32(maxKernelBatch) {
 		clamped := kb.UMin(kb.M.ConstantU32(kb.TU32, bi), bMax)
-		offs[bi] = kb.IMul(clamped, colsV4)
+		offs[bi] = kb.Shl(clamped, kb.C8)
 	}
-	return offs
+	colsV4 := kb.Shr(a.cols, kb.C2)
+	tid := kb.LocalIdx()
+	c6 := kb.M.ConstantU32(kb.TU32, 6)
+	cHi := kb.M.ConstantU32(kb.TU32, hiOff)
+	loBase := kb.IAdd(kb.Shl(bLane, c6), xOff)
+	tailBase := kb.IAdd(kb.Shl(kb.BitAnd(bLane, kb.C1), c6), xOff)
+	ctx := batchLDSCtx{
+		smemX:    a.smemX,
+		smemPtr:  a.smemPtr,
+		smemOffs: offs,
+		tid:      tid,
+		swizTid:  swiz(kb, tid),
+		colsV4:   colsV4,
+		colsV4M1: kb.ISub(colsV4, kb.C1),
+	}
+	for w := range uint32(4) {
+		cw := kb.M.ConstantU32(kb.TU32, w)
+		fl := kb.IAdd(loBase, cw)
+		tl := kb.IAdd(tailBase, cw)
+		ctx.fullLo[w] = swiz(kb, fl)
+		ctx.fullHi[w] = swiz(kb, kb.IAdd(fl, cHi))
+		ctx.tailLo[w] = swiz(kb, tl)
+		ctx.tailHi[w] = swiz(kb, kb.IAdd(tl, cHi))
+	}
+	return ctx
+}
+
+func emitLoadXTileToLDS(kb *KernelBuilder, xBuf uint32, lds batchLDSCtx, batch, bBase uint32) {
+	c6 := kb.M.ConstantU32(kb.TU32, 6)
+	xCol := kb.UMin(kb.IAdd(kb.Shl(bBase, c6), lds.tid), lds.colsV4M1)
+	kb.ForU32DontUnroll(kb.C0, batch, kb.C1, func(bi uint32) {
+		v := kb.LoadVec4F32(xBuf, kb.IAdd(kb.IMul(bi, lds.colsV4), xCol))
+		kb.StoreSharedVec4F32(lds.smemX, lds.smemPtr, kb.IAdd(kb.Shl(bi, kb.C8), lds.swizTid), v)
+	})
 }
 
 func allocBatchAccPairs(kb *KernelBuilder) (aAccs, bAccs []uint32) {
@@ -72,13 +131,13 @@ func allocBatchAccPairs(kb *KernelBuilder) (aAccs, bAccs []uint32) {
 	return aAccs, bAccs
 }
 
-func emitBatchPairBody(kb *KernelBuilder, r batchPairAccumReq, bi int, cHi uint32) {
-	xb0 := kb.IAdd(r.xRowOffs[bi], r.xwBase)
-	xb1 := kb.IAdd(r.xRowOffs[bi+1], r.xwBase)
-	xv00 := kb.LoadVec4F32(r.xBuf, xb0)
-	xv01 := kb.LoadVec4F32(r.xBuf, kb.IAdd(xb0, cHi))
-	xv10 := kb.LoadVec4F32(r.xBuf, xb1)
-	xv11 := kb.LoadVec4F32(r.xBuf, kb.IAdd(xb1, cHi))
+func emitBatchPairBody(kb *KernelBuilder, r batchPairAccumReq, bi int) {
+	off0 := r.smemOffs[bi]
+	off1 := r.smemOffs[bi+1]
+	xv00 := kb.LoadSharedVec4F32(r.smemX, r.smemPtr, kb.IAdd(off0, r.swizLo))
+	xv01 := kb.LoadSharedVec4F32(r.smemX, r.smemPtr, kb.IAdd(off0, r.swizHi))
+	xv10 := kb.LoadSharedVec4F32(r.smemX, r.smemPtr, kb.IAdd(off1, r.swizLo))
+	xv11 := kb.LoadSharedVec4F32(r.smemX, r.smemPtr, kb.IAdd(off1, r.swizHi))
 
 	aC0 := kb.LoadLocal(kb.TF32, r.aAccs[bi])
 	bC0 := kb.LoadLocal(kb.TF32, r.bAccs[bi])
@@ -103,25 +162,24 @@ func emitBatchPairBody(kb *KernelBuilder, r batchPairAccumReq, bi int, cHi uint3
 }
 
 func emitBatchAccumPair(kb *KernelBuilder, r batchPairAccumReq) {
-	cHi := kb.M.ConstantU32(kb.TU32, r.hiOff)
-	for bi := 0; bi < len(r.xRowOffs); bi += 2 {
+	for bi := 0; bi < len(r.smemOffs); bi += 2 {
 		if bi == 0 {
-			emitBatchPairBody(kb, r, bi, cHi)
+			emitBatchPairBody(kb, r, bi)
 			continue
 		}
 		kb.If(kb.UGt(r.batch, kb.M.ConstantU32(kb.TU32, uint32(bi))), func() {
-			emitBatchPairBody(kb, r, bi, cHi)
+			emitBatchPairBody(kb, r, bi)
 		})
 	}
 }
 
-func emitBatchTailPairBody(kb *KernelBuilder, r batchPairAccumReq, bi int, cHi, isSecond uint32) {
-	xb0 := kb.IAdd(r.xRowOffs[bi], r.xwBase)
-	xb1 := kb.IAdd(r.xRowOffs[bi+1], r.xwBase)
-	xv00 := kb.LoadVec4F32(r.xBuf, xb0)
-	xv01 := kb.LoadVec4F32(r.xBuf, kb.IAdd(xb0, cHi))
-	xv10 := kb.LoadVec4F32(r.xBuf, xb1)
-	xv11 := kb.LoadVec4F32(r.xBuf, kb.IAdd(xb1, cHi))
+func emitBatchTailPairBody(kb *KernelBuilder, r batchPairAccumReq, bi int, isSecond uint32) {
+	off0 := r.smemOffs[bi]
+	off1 := r.smemOffs[bi+1]
+	xv00 := kb.LoadSharedVec4F32(r.smemX, r.smemPtr, kb.IAdd(off0, r.swizLo))
+	xv01 := kb.LoadSharedVec4F32(r.smemX, r.smemPtr, kb.IAdd(off0, r.swizHi))
+	xv10 := kb.LoadSharedVec4F32(r.smemX, r.smemPtr, kb.IAdd(off1, r.swizLo))
+	xv11 := kb.LoadSharedVec4F32(r.smemX, r.smemPtr, kb.IAdd(off1, r.swizHi))
 
 	p0, p1 := kb.CF0, kb.CF0
 	for k := range uint32(4) {
@@ -137,20 +195,20 @@ func emitBatchTailPairBody(kb *KernelBuilder, r batchPairAccumReq, bi int, cHi, 
 }
 
 func emitBatchAccumTailPair(kb *KernelBuilder, r batchPairAccumReq, isSecond uint32) {
-	cHi := kb.M.ConstantU32(kb.TU32, r.hiOff)
-	for bi := 0; bi < len(r.xRowOffs); bi += 2 {
+	for bi := 0; bi < len(r.smemOffs); bi += 2 {
 		if bi == 0 {
-			emitBatchTailPairBody(kb, r, bi, cHi, isSecond)
+			emitBatchTailPairBody(kb, r, bi, isSecond)
 			continue
 		}
 		kb.If(kb.UGt(r.batch, kb.M.ConstantU32(kb.TU32, uint32(bi))), func() {
-			emitBatchTailPairBody(kb, r, bi, cHi, isSecond)
+			emitBatchTailPairBody(kb, r, bi, isSecond)
 		})
 	}
 }
 
 func emitBatchStorePairRows(kb *KernelBuilder, a matVecBatchArgs, aAccs, bAccs []uint32, rows uint32) {
-	hasR1 := kb.ULt(a.row1, rows)
+	hasR0 := kb.ULt(a.outRow0, rows)
+	hasR1 := kb.ULt(a.outRow1, rows)
 	for bi := range uint32(maxKernelBatch) {
 		cBi := kb.M.ConstantU32(kb.TU32, bi)
 		kb.If(kb.ULt(cBi, a.batch), func() {
@@ -158,9 +216,11 @@ func emitBatchStorePairRows(kb *KernelBuilder, a matVecBatchArgs, aAccs, bAccs [
 			s1 := kb.SubgroupFAdd(kb.LoadLocal(kb.TF32, bAccs[bi]))
 			kb.If(kb.IEq(a.lane, kb.C0), func() {
 				base := kb.IMul(cBi, rows)
-				kb.StoreF32(a.yF32, kb.IAdd(base, a.row0), s0)
+				kb.If(hasR0, func() {
+					kb.StoreF32(a.yF32, kb.IAdd(base, a.outRow0), s0)
+				})
 				kb.If(hasR1, func() {
-					kb.StoreF32(a.yF32, kb.IAdd(base, a.row1), s1)
+					kb.StoreF32(a.yF32, kb.IAdd(base, a.outRow1), s1)
 				})
 			})
 		})
@@ -168,14 +228,15 @@ func emitBatchStorePairRows(kb *KernelBuilder, a matVecBatchArgs, aAccs, bAccs [
 }
 
 func emitBatchStoreGateUp(kb *KernelBuilder, a matVecBatchArgs, gAccs, uAccs []uint32, dFF uint32) {
+	hasR0 := kb.ULt(a.outRow0, dFF)
 	for bi := range uint32(maxKernelBatch) {
 		cBi := kb.M.ConstantU32(kb.TU32, bi)
 		kb.If(kb.ULt(cBi, a.batch), func() {
 			gSum := kb.SubgroupFAdd(kb.LoadLocal(kb.TF32, gAccs[bi]))
 			uSum := kb.SubgroupFAdd(kb.LoadLocal(kb.TF32, uAccs[bi]))
-			kb.If(kb.IEq(a.lane, kb.C0), func() {
+			kb.If(kb.LogAnd(kb.IEq(a.lane, kb.C0), hasR0), func() {
 				silu := kb.FMul(gSum, kb.Sigmoid(gSum))
-				kb.StoreF32(a.yF32, kb.IAdd(kb.IMul(cBi, dFF), a.row0), kb.FMul(silu, uSum))
+				kb.StoreF32(a.yF32, kb.IAdd(kb.IMul(cBi, dFF), a.outRow0), kb.FMul(silu, uSum))
 			})
 		})
 	}
@@ -206,74 +267,78 @@ func dequantQ6KSoAWordPair(kb *KernelBuilder, dctx q6kSoADotCtx, p q6kSoARowPara
 }
 
 type batchLoopDims struct {
-	nBlocks, nFull, rem, colsV4, bLane, xOff, aBlk, bBlk uint32
+	nBlocks, nFull, rem, bLane, aBlk, bBlk uint32
 }
 
 type batchWordAccum struct {
-	fullPair func(b uint32, xRowOffs []uint32)
-	tailOne  func(b, isSecond uint32, xRowOffs []uint32)
+	fullPair func(b uint32)
+	tailOne  func(b, isSecond uint32)
 }
 
-func emitBatchPairLoopAndTail(kb *KernelBuilder, a matVecBatchArgs, d batchLoopDims, fn batchWordAccum) {
-	xRowOffs := buildClampedXRowOffs(kb, a.batch, d.colsV4, maxKernelBatch)
+func emitBatchPairLoopAndTail(kb *KernelBuilder, a matVecBatchArgs, d batchLoopDims, lds batchLDSCtx, fn batchWordAccum) {
 	isRem2 := kb.IEq(d.rem, kb.C2)
 	loopEnd := kb.Select(kb.TU32, isRem2, d.nFull, d.nBlocks)
 	kb.ForU32DontUnroll(kb.C0, loopEnd, kb.C4, func(b0 uint32) {
+		emitLoadXTileToLDS(kb, a.xBuf, lds, a.batch, b0)
+		kb.WorkgroupBarrier()
 		b := kb.IAdd(b0, d.bLane)
 		kb.If(kb.ULt(b, d.nBlocks), func() {
-			fn.fullPair(b, xRowOffs)
+			fn.fullPair(b)
 		})
+		kb.WorkgroupBarrier()
 	})
 	kb.If(isRem2, func() {
+		emitLoadXTileToLDS(kb, a.xBuf, lds, a.batch, d.nFull)
+		kb.WorkgroupBarrier()
 		isSecond := kb.UGe(d.bLane, kb.C2)
 		bTail := kb.IAdd(d.nFull, kb.BitAnd(d.bLane, kb.C1))
-		fn.tailOne(bTail, isSecond, xRowOffs)
+		fn.tailOne(bTail, isSecond)
 	})
 }
 
 func emitQ4KBatchPairBody(kb *KernelBuilder, bufs q4kSoABufs, a matVecBatchArgs, rowPairOut uint32, isGateUp bool) {
 	c24 := kb.M.ConstantU32(kb.TU32, 24)
-	c6 := kb.M.ConstantU32(kb.TU32, 6)
 	dctx := q4kSoADotCtx{shifts: []uint32{kb.C0, kb.C8, kb.C16, c24}, c0F: kb.M.ConstantU32(kb.TU32, 0x0F)}
 
 	nBlocks := kb.Shr(a.cols, kb.C8)
 	lane8 := kb.BitAnd(a.lane, kb.C7)
 	g := kb.Shr(lane8, kb.C1)
 	half32 := kb.BitAnd(lane8, kb.C1)
+	xOff := kb.IAdd(kb.Shl(g, kb.C4), kb.Shl(half32, kb.C2))
+	bLane := kb.Shr(a.lane, kb.C3)
 	d := batchLoopDims{
 		nBlocks: nBlocks,
 		nFull:   kb.BitAnd(nBlocks, kb.M.ConstantU32(kb.TU32, ^uint32(3))),
 		rem:     kb.BitAnd(nBlocks, kb.C3),
-		colsV4:  kb.Shr(a.cols, kb.C2),
-		bLane:   kb.Shr(a.lane, kb.C3),
-		xOff:    kb.IAdd(kb.Shl(g, kb.C4), kb.Shl(half32, kb.C2)),
+		bLane:   bLane,
 		aBlk:    kb.IMul(a.row0, nBlocks),
 		bBlk:    kb.IMul(a.row1, nBlocks),
 	}
+	lds := buildBatchLDSCtx(kb, a, xOff, bLane, 8, swizQ4)
 	aAccs, bAccs := allocBatchAccPairs(kb)
 
-	emitBatchPairLoopAndTail(kb, a, d, batchWordAccum{
-		fullPair: func(b uint32, xRowOffs []uint32) {
+	emitBatchPairLoopAndTail(kb, a, d, lds, batchWordAccum{
+		fullPair: func(b uint32) {
 			pa := loadQ4KSoARowUnchecked(kb, bufs, d.aBlk, b, lane8, g)
 			pb := loadQ4KSoARowUnchecked(kb, bufs, d.bBlk, b, lane8, g)
-			xBase := kb.IAdd(kb.Shl(b, c6), d.xOff)
 			for w := range uint32(4) {
 				a0, a1 := dequantQ4KSoAWordPair(kb, dctx, pa, w)
 				b0, b1 := dequantQ4KSoAWordPair(kb, dctx, pb, w)
 				emitBatchAccumPair(kb, batchPairAccumReq{
-					xBuf: a.xBuf, batch: a.batch, xRowOffs: xRowOffs, xwBase: kb.IAdd(xBase, kb.M.ConstantU32(kb.TU32, w)), hiOff: 8,
+					smemX: lds.smemX, smemPtr: lds.smemPtr, batch: a.batch, smemOffs: lds.smemOffs,
+					swizLo: lds.fullLo[w], swizHi: lds.fullHi[w],
 					aAccs: aAccs, bAccs: bAccs, a0: a0, a1: a1, b0: b0, b1: b1,
 				})
 			}
 		},
-		tailOne: func(b, isSecond uint32, xRowOffs []uint32) {
+		tailOne: func(b, isSecond uint32) {
 			rBlk := kb.Select(kb.TU32, isSecond, d.bBlk, d.aBlk)
 			p := loadQ4KSoARowUnchecked(kb, bufs, rBlk, b, lane8, g)
-			xBase := kb.IAdd(kb.Shl(b, c6), d.xOff)
 			for w := range uint32(4) {
 				w0, w1 := dequantQ4KSoAWordPair(kb, dctx, p, w)
 				emitBatchAccumTailPair(kb, batchPairAccumReq{
-					xBuf: a.xBuf, batch: a.batch, xRowOffs: xRowOffs, xwBase: kb.IAdd(xBase, kb.M.ConstantU32(kb.TU32, w)), hiOff: 8,
+					smemX: lds.smemX, smemPtr: lds.smemPtr, batch: a.batch, smemOffs: lds.smemOffs,
+					swizLo: lds.tailLo[w], swizHi: lds.tailHi[w],
 					aAccs: aAccs, bAccs: bAccs, a0: w0, a1: w1,
 				}, isSecond)
 			}
@@ -288,7 +353,6 @@ func emitQ4KBatchPairBody(kb *KernelBuilder, bufs q4kSoABufs, a matVecBatchArgs,
 
 func emitQ6KBatchPairBody(kb *KernelBuilder, bufs q6kSoABufs, a matVecBatchArgs, rows uint32) {
 	c24 := kb.M.ConstantU32(kb.TU32, 24)
-	c6 := kb.M.ConstantU32(kb.TU32, 6)
 	li := decodeQ6KSoALane(kb, a.lane)
 	dctx := q6kSoADotCtx{
 		li:     li,
@@ -298,40 +362,41 @@ func emitQ6KBatchPairBody(kb *KernelBuilder, bufs q6kSoABufs, a matVecBatchArgs,
 	}
 
 	nBlocks := kb.Shr(a.cols, kb.C8)
+	xOff := kb.IAdd(kb.Shl(li.h, kb.C5), kb.IAdd(kb.Shl(li.sub, kb.C3), kb.Shl(li.q, kb.C2)))
+	bLane := kb.Shr(a.lane, kb.C3)
 	d := batchLoopDims{
 		nBlocks: nBlocks,
 		nFull:   kb.BitAnd(nBlocks, kb.M.ConstantU32(kb.TU32, ^uint32(3))),
 		rem:     kb.BitAnd(nBlocks, kb.C3),
-		colsV4:  kb.Shr(a.cols, kb.C2),
-		bLane:   kb.Shr(a.lane, kb.C3),
-		xOff:    kb.IAdd(kb.Shl(li.h, kb.C5), kb.IAdd(kb.Shl(li.sub, kb.C3), kb.Shl(li.q, kb.C2))),
+		bLane:   bLane,
 		aBlk:    kb.IMul(a.row0, nBlocks),
 		bBlk:    kb.IMul(a.row1, nBlocks),
 	}
+	lds := buildBatchLDSCtx(kb, a, xOff, bLane, 16, swizQ6)
 	aAccs, bAccs := allocBatchAccPairs(kb)
 
-	emitBatchPairLoopAndTail(kb, a, d, batchWordAccum{
-		fullPair: func(b uint32, xRowOffs []uint32) {
+	emitBatchPairLoopAndTail(kb, a, d, lds, batchWordAccum{
+		fullPair: func(b uint32) {
 			pa := loadQ6KSoARowUnchecked(kb, bufs, d.aBlk, b, li)
 			pb := loadQ6KSoARowUnchecked(kb, bufs, d.bBlk, b, li)
-			xBase := kb.IAdd(kb.Shl(b, c6), d.xOff)
 			for w := range uint32(4) {
 				a0, a1 := dequantQ6KSoAWordPair(kb, dctx, pa, w)
 				b0, b1 := dequantQ6KSoAWordPair(kb, dctx, pb, w)
 				emitBatchAccumPair(kb, batchPairAccumReq{
-					xBuf: a.xBuf, batch: a.batch, xRowOffs: xRowOffs, xwBase: kb.IAdd(xBase, kb.M.ConstantU32(kb.TU32, w)), hiOff: 16,
+					smemX: lds.smemX, smemPtr: lds.smemPtr, batch: a.batch, smemOffs: lds.smemOffs,
+					swizLo: lds.fullLo[w], swizHi: lds.fullHi[w],
 					aAccs: aAccs, bAccs: bAccs, a0: a0, a1: a1, b0: b0, b1: b1,
 				})
 			}
 		},
-		tailOne: func(b, isSecond uint32, xRowOffs []uint32) {
+		tailOne: func(b, isSecond uint32) {
 			rBlk := kb.Select(kb.TU32, isSecond, d.bBlk, d.aBlk)
 			p := loadQ6KSoARowUnchecked(kb, bufs, rBlk, b, li)
-			xBase := kb.IAdd(kb.Shl(b, c6), d.xOff)
 			for w := range uint32(4) {
 				w0, w1 := dequantQ6KSoAWordPair(kb, dctx, p, w)
 				emitBatchAccumTailPair(kb, batchPairAccumReq{
-					xBuf: a.xBuf, batch: a.batch, xRowOffs: xRowOffs, xwBase: kb.IAdd(xBase, kb.M.ConstantU32(kb.TU32, w)), hiOff: 16,
+					smemX: lds.smemX, smemPtr: lds.smemPtr, batch: a.batch, smemOffs: lds.smemOffs,
+					swizLo: lds.tailLo[w], swizHi: lds.tailHi[w],
 					aAccs: aAccs, bAccs: bAccs, a0: w0, a1: w1,
 				}, isSecond)
 			}
@@ -341,13 +406,15 @@ func emitQ6KBatchPairBody(kb *KernelBuilder, bufs q6kSoABufs, a matVecBatchArgs,
 }
 
 // BuildMatVecQ4KBatch computes y[b, row] = dot(W[row], x[b]) for SoA Q4_K weight matrix W [Rows, Cols]
-// and up to 8 batch vectors using 2 rows/wave, uniform pair guards, and a packed rem==2 tail.
-// Dispatch: gx = (Rows+7)/8, gy = 1, gz = 1, local_size_x = 128.
+// and up to 8 batch vectors using 2 rows/wave, bank-conflict-free LDS x-caching, uniform pair guards,
+// and a packed rem==2 tail.
+// Dispatch: gx = (Rows+15)/16, gy = 1, gz = 1, local_size_x = 256.
 func BuildMatVecQ4KBatch() []uint32 {
 	types := []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32}
 	offsets := []uint32{0, 8, 16, 24, 28, 32, 36}
-	kb := NewKernelBuilder(128, types, offsets, true)
-	kb.BeginMain(128)
+	kb := NewKernelBuilder(256, types, offsets, true)
+	smemX, smemPtr := kb.DeclareWorkgroupVec4F32(maxKernelBatch * batchXTileVec4)
+	kb.BeginMain(256)
 
 	wAddr := kb.LoadPC(0, kb.TU64)
 	xV4 := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(1, kb.TU64))
@@ -360,26 +427,28 @@ func BuildMatVecQ4KBatch() []uint32 {
 
 	wave := kb.Shr(kb.LocalIdx(), kb.C5)
 	lane := kb.SubLane()
-	row0 := kb.IAdd(kb.Shl(kb.WGIdX(), kb.C3), kb.Shl(wave, kb.C1))
+	rowsM1 := kb.ISub(rows, kb.C1)
+	row0 := kb.IAdd(kb.Shl(kb.WGIdX(), kb.C4), kb.Shl(wave, kb.C1))
 	row1 := kb.IAdd(row0, kb.C1)
-	row1Eff := kb.UMin(row1, kb.ISub(rows, kb.C1))
+	row0Eff := kb.UMin(row0, rowsM1)
+	row1Eff := kb.UMin(row1, rowsM1)
 
-	kb.If(kb.ULt(row0, rows), func() {
-		emitQ4KBatchPairBody(kb, bufs, matVecBatchArgs{
-			xBuf: xV4, yF32: yF32, row0: row0, row1: row1Eff, cols: cols, batch: batch, lane: lane,
-		}, rows, false)
-	})
+	emitQ4KBatchPairBody(kb, bufs, matVecBatchArgs{
+		xBuf: xV4, yF32: yF32, smemX: smemX, smemPtr: smemPtr, row0: row0Eff, row1: row1Eff, outRow0: row0, outRow1: row1, cols: cols, batch: batch, lane: lane,
+	}, rows, false)
 	return kb.EndMain()
 }
 
 // BuildMatVecQ6KBatch computes y[b, row] = dot(W[row], x[b]) for SoA Q6_K weight matrix W [Rows, Cols]
-// and up to 8 batch vectors using 2 rows/wave, uniform pair guards, and a packed rem==2 tail.
-// Dispatch: gx = (Rows+7)/8, gy = 1, gz = 1, local_size_x = 128.
+// and up to 8 batch vectors using 2 rows/wave, bank-conflict-free LDS x-caching, uniform pair guards,
+// and a packed rem==2 tail.
+// Dispatch: gx = (Rows+15)/16, gy = 1, gz = 1, local_size_x = 256.
 func BuildMatVecQ6KBatch() []uint32 {
 	types := []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32}
 	offsets := []uint32{0, 8, 16, 24, 28, 32, 36}
-	kb := NewKernelBuilder(128, types, offsets, true)
-	kb.BeginMain(128)
+	kb := NewKernelBuilder(256, types, offsets, true)
+	smemX, smemPtr := kb.DeclareWorkgroupVec4F32(maxKernelBatch * batchXTileVec4)
+	kb.BeginMain(256)
 
 	wAddr := kb.LoadPC(0, kb.TU64)
 	xV4 := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(1, kb.TU64))
@@ -392,27 +461,28 @@ func BuildMatVecQ6KBatch() []uint32 {
 
 	wave := kb.Shr(kb.LocalIdx(), kb.C5)
 	lane := kb.SubLane()
-	row0 := kb.IAdd(kb.Shl(kb.WGIdX(), kb.C3), kb.Shl(wave, kb.C1))
+	rowsM1 := kb.ISub(rows, kb.C1)
+	row0 := kb.IAdd(kb.Shl(kb.WGIdX(), kb.C4), kb.Shl(wave, kb.C1))
 	row1 := kb.IAdd(row0, kb.C1)
-	row1Eff := kb.UMin(row1, kb.ISub(rows, kb.C1))
+	row0Eff := kb.UMin(row0, rowsM1)
+	row1Eff := kb.UMin(row1, rowsM1)
 
-	kb.If(kb.ULt(row0, rows), func() {
-		emitQ6KBatchPairBody(kb, bufs, matVecBatchArgs{
-			xBuf: xV4, yF32: yF32, row0: row0, row1: row1Eff, cols: cols, batch: batch, lane: lane,
-		}, rows)
-	})
+	emitQ6KBatchPairBody(kb, bufs, matVecBatchArgs{
+		xBuf: xV4, yF32: yF32, smemX: smemX, smemPtr: smemPtr, row0: row0Eff, row1: row1Eff, outRow0: row0, outRow1: row1, cols: cols, batch: batch, lane: lane,
+	}, rows)
 	return kb.EndMain()
 }
 
 // BuildGateUpSwiGLUQ4KBatch computes out[b, r] = silu(dot(W[r], x[b])) * dot(W[r+DFF], x[b])
 // for non-interleaved SoA Q4_K weight matrix W [2*DFF, Cols] and up to 8 batch vectors
-// using uniform pair guards and a packed rem==2 tail.
-// Dispatch: gx = (DFF+3)/4, gy = 1, gz = 1, local_size_x = 128.
+// using bank-conflict-free LDS x-caching, uniform pair guards, and a packed rem==2 tail.
+// Dispatch: gx = (DFF+7)/8, gy = 1, gz = 1, local_size_x = 256.
 func BuildGateUpSwiGLUQ4KBatch() []uint32 {
 	types := []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32}
 	offsets := []uint32{0, 8, 16, 24, 28, 32, 36}
-	kb := NewKernelBuilder(128, types, offsets, true)
-	kb.BeginMain(128)
+	kb := NewKernelBuilder(256, types, offsets, true)
+	smemX, smemPtr := kb.DeclareWorkgroupVec4F32(maxKernelBatch * batchXTileVec4)
+	kb.BeginMain(256)
 
 	wAddr := kb.LoadPC(0, kb.TU64)
 	xV4 := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(1, kb.TU64))
@@ -425,12 +495,11 @@ func BuildGateUpSwiGLUQ4KBatch() []uint32 {
 
 	wave := kb.Shr(kb.LocalIdx(), kb.C5)
 	lane := kb.SubLane()
-	row := kb.IAdd(kb.Shl(kb.WGIdX(), kb.C2), wave)
+	row := kb.IAdd(kb.Shl(kb.WGIdX(), kb.C3), wave)
+	rowEff := kb.UMin(row, kb.ISub(dFF, kb.C1))
 
-	kb.If(kb.ULt(row, dFF), func() {
-		emitQ4KBatchPairBody(kb, bufs, matVecBatchArgs{
-			xBuf: xV4, yF32: outF32, row0: row, row1: kb.IAdd(row, dFF), cols: cols, batch: batch, lane: lane,
-		}, dFF, true)
-	})
+	emitQ4KBatchPairBody(kb, bufs, matVecBatchArgs{
+		xBuf: xV4, yF32: outF32, smemX: smemX, smemPtr: smemPtr, row0: rowEff, row1: kb.IAdd(rowEff, dFF), outRow0: row, cols: cols, batch: batch, lane: lane,
+	}, dFF, true)
 	return kb.EndMain()
 }

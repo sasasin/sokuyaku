@@ -32,7 +32,8 @@ func (e *Engine) ForwardVerify(tokens []int32, startPos, slot int, wantLogits bo
 	for i, tok := range tokens {
 		items[i] = BatchItem{Token: tok, Pos: startPos + i, Slot: slot}
 	}
-	return e.executeBatchStep(items, wantLogits, true)
+	// Use strict FP32 batched matvec (allowCoop=false) so verification matches B=1 argmax bit-for-bit.
+	return e.executeBatchStep(items, wantLogits, true, false)
 }
 
 // VerifyLogits returns the logit slice for verified position idx after ForwardVerify(..., true).
