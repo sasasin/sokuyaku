@@ -339,6 +339,12 @@ func copyItemsCoalesced(ctx *vk.Context, cb *vk.CommandBuffer, staging *vk.Buffe
 	return flush()
 }
 
+// swaKVCap reserves prefillMaxT headroom above the sliding window so a chunk's
+// batched KV writes never overwrite in-window past keys before attention reads them.
+func swaKVCap(slidingWindow, maxCtx int) int {
+	return min(slidingWindow+prefillMaxT, maxCtx)
+}
+
 func assembleLayers(cfg gguf.PLaMo3Config, tmap map[string]gpuTensor, kvBase uint64, maxCtx, maxBatch int) ([]gpuLayer, uint64) {
 	layers := make([]gpuLayer, cfg.BlockCount)
 	kvDim := uint64(cfg.HeadCountKV * cfg.ValueLength * 2)
@@ -349,7 +355,7 @@ func assembleLayers(cfg gguf.PLaMo3Config, tmap map[string]gpuTensor, kvBase uin
 		kvCap := uint32(maxCtx)
 		kvWin := uint32(0)
 		if !isFull && cfg.SlidingWindow > 0 {
-			kvCap = uint32(min(cfg.SlidingWindow, maxCtx))
+			kvCap = uint32(swaKVCap(cfg.SlidingWindow, maxCtx))
 			kvWin = uint32(cfg.SlidingWindow)
 		}
 		slotBytes := align256(uint64(kvCap) * kvDim)
@@ -388,7 +394,7 @@ func calcKVBytes(cfg gguf.PLaMo3Config, maxCtx, maxBatch int) uint64 {
 	for i := range cfg.BlockCount {
 		kvCap := uint64(maxCtx)
 		if !cfg.IsFullAttention(i) && cfg.SlidingWindow > 0 {
-			kvCap = uint64(min(cfg.SlidingWindow, maxCtx))
+			kvCap = uint64(swaKVCap(cfg.SlidingWindow, maxCtx))
 		}
 		total += 2 * align256(kvCap*kvDim) * uint64(maxBatch)
 	}

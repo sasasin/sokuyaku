@@ -211,7 +211,7 @@ func TestFlashAttnPrefillParity(t *testing.T) {
 	if err != nil {
 		t.Skipf("0.8b model not cached: %v", err)
 	}
-	eng, err := LoadModel(Options{ModelPath: modelPath, MaxContext: 2048})
+	eng, err := LoadModel(Options{ModelPath: modelPath, MaxContext: 4096})
 	if err != nil {
 		t.Fatalf("LoadModel: %v", err)
 	}
@@ -222,7 +222,7 @@ func TestFlashAttnPrefillParity(t *testing.T) {
 
 	g := loadGolden08B(t)
 	base := g.Entries[4].TokenIDs
-	for _, length := range []int{146, 1100} {
+	for _, length := range []int{146, 512, 2048, 4096} {
 		prompt := makeRepeatedPrompt(base, length)
 		wantTop, err := eng.ForwardPrefill(prompt, 0, 0, true, true)
 		if err != nil {

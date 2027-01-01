@@ -140,6 +140,7 @@ func runModelBench(t *testing.T, size string, b8MaxToks int) {
 
 	prefill512TPS := runBenchPrefill(t, eng, longCase.TokenIDs, 512)
 	prefill2048TPS := runBenchPrefill(t, eng, longCase.TokenIDs, 2048)
+	prefill4096TPS := runBenchPrefill(t, eng, longCase.TokenIDs, 4096)
 
 	b8Entries := make([]benchEntry, 8)
 	b8Uniform := make([]benchEntry, 8)
@@ -162,11 +163,11 @@ func runModelBench(t *testing.T, size string, b8MaxToks int) {
 	}
 
 	if size == "0.8b" {
-		t.Logf("[BENCH_RESULT] load_ms=%.2f prefill_tps=%.2f prefill_512_tps=%.2f prefill_2048_tps=%.2f decode_tps_b1=%.2f ttft_ms=%.2f b8_wall_ms=%.2f b8_agg_decode_tps=%.2f b8_uniform_decode_tps=%.2f b8_avg_ttft_ms=%.2f b8_max_ttft_ms=%.2f",
-			loadMS, prefillTPS, prefill512TPS, prefill2048TPS, decodeTPS, res.TTFTMS, b8Wall, b8AggTPS, b8UniTPS, b8AvgTTFT, b8MaxTTFT)
+		t.Logf("[BENCH_RESULT] load_ms=%.2f prefill_tps=%.2f prefill_512_tps=%.2f prefill_2048_tps=%.2f prefill_4096_tps=%.2f decode_tps_b1=%.2f ttft_ms=%.2f b8_wall_ms=%.2f b8_agg_decode_tps=%.2f b8_uniform_decode_tps=%.2f b8_avg_ttft_ms=%.2f b8_max_ttft_ms=%.2f",
+			loadMS, prefillTPS, prefill512TPS, prefill2048TPS, prefill4096TPS, decodeTPS, res.TTFTMS, b8Wall, b8AggTPS, b8UniTPS, b8AvgTTFT, b8MaxTTFT)
 	} else {
-		t.Logf("[BENCH_%s] load_ms=%.2f prefill_tps=%.2f prefill_512_tps=%.2f prefill_2048_tps=%.2f decode_tps_b1=%.2f ttft_ms=%.2f b8_wall_ms=%.2f b8_agg_decode_tps=%.2f b8_uniform_decode_tps=%.2f b8_avg_ttft_ms=%.2f b8_max_ttft_ms=%.2f",
-			strings.ToUpper(size), loadMS, prefillTPS, prefill512TPS, prefill2048TPS, decodeTPS, res.TTFTMS, b8Wall, b8AggTPS, b8UniTPS, b8AvgTTFT, b8MaxTTFT)
+		t.Logf("[BENCH_%s] load_ms=%.2f prefill_tps=%.2f prefill_512_tps=%.2f prefill_2048_tps=%.2f prefill_4096_tps=%.2f decode_tps_b1=%.2f ttft_ms=%.2f b8_wall_ms=%.2f b8_agg_decode_tps=%.2f b8_uniform_decode_tps=%.2f b8_avg_ttft_ms=%.2f b8_max_ttft_ms=%.2f",
+			strings.ToUpper(size), loadMS, prefillTPS, prefill512TPS, prefill2048TPS, prefill4096TPS, decodeTPS, res.TTFTMS, b8Wall, b8AggTPS, b8UniTPS, b8AvgTTFT, b8MaxTTFT)
 	}
 	t.Logf("load breakdown (%s): open=%.1fms tok=%.1fms pipe=%.1fms upload=%.1fms | gen=%d toks finish=%s",
 		size, lp.ModelOpenMS, lp.TokenizerBuildMS, lp.PipelineBuildMS, lp.WeightUploadMS, len(res.Tokens), res.FinishReason)
