@@ -54,8 +54,14 @@ func prefixByteEnds(s string, dst []int) []int {
 	return dst
 }
 
-func addTokenSuffixes(suffixToScore map[string]float64, tok string, score float64) {
-	suffixToScore[tok] = score
+type sufEntry struct {
+	score   float64
+	tokenID int32
+	id      int32
+}
+
+func addTokenSuffixes(entries map[string]sufEntry, tok string, score float64, tokenID int32) {
+	entries[tok] = sufEntry{score: score, tokenID: tokenID}
 	for i := 0; i < len(tok); {
 		_, sz := utf8.DecodeRuneInString(tok[i:])
 		i += sz
@@ -63,8 +69,8 @@ func addTokenSuffixes(suffixToScore map[string]float64, tok string, score float6
 			continue
 		}
 		suf := tok[i:]
-		if _, exists := suffixToScore[suf]; !exists {
-			suffixToScore[suf] = math.NaN()
+		if _, exists := entries[suf]; !exists {
+			entries[suf] = sufEntry{score: math.NaN(), tokenID: -1}
 		}
 	}
 }
@@ -77,90 +83,87 @@ func isByteToken(tok string, ttypes []int32, idx int) bool {
 	return ok
 }
 
-func buildSuffixMaps(tokens []string, scores []float32, ttypes []int32, byteTokens *[256]int32) (map[string]float64, map[string]int32, error) {
-	suffixToScore := make(map[string]float64, len(tokens)*2)
-	tokenToID := make(map[string]int32, len(tokens)+1)
-
+func buildSuffixEntries(tokens []string, scores []float32, ttypes []int32, byteTokens *[256]int32) (map[string]sufEntry, error) {
+	entries := make(map[string]sufEntry, len(tokens)*2)
 	for i, tok := range tokens {
 		id := int32(i)
-		tokenToID[tok] = id
 		if isByteToken(tok, ttypes, i) {
 			b, ok := parseByteToken(tok)
 			if !ok {
-				return nil, nil, fmt.Errorf("invalid byte token %q at id %d", tok, id)
+				return nil, fmt.Errorf("invalid byte token %q at id %d", tok, id)
 			}
 			byteTokens[b] = id
 			continue
 		}
-		addTokenSuffixes(suffixToScore, tok, float64(scores[i]))
+		addTokenSuffixes(entries, tok, float64(scores[i]), id)
 	}
-	tokenToID[string(boundaryRune)] = boundaryToken
-	addTokenSuffixes(suffixToScore, string(boundaryRune), 0)
+	addTokenSuffixes(entries, string(boundaryRune), 0, boundaryToken)
 	for b := range 256 {
 		if byteTokens[b] == 0 {
-			return nil, nil, fmt.Errorf("missing byte token <0x%02X>", b)
+			return nil, fmt.Errorf("missing byte token <0x%02X>", b)
 		}
 	}
-	return suffixToScore, tokenToID, nil
+	return entries, nil
 }
 
-func buildAhoCorasickTable(suffixToScore map[string]float64, tokenToID map[string]int32) (map[int64]int32, []tableRow) {
-	suffixes := make([]string, 0, len(suffixToScore)+1)
-	for s := range suffixToScore {
+func buildAhoCorasickTable(entries map[string]sufEntry) (map[int64]int32, []tableRow) {
+	suffixes := make([]string, 0, len(entries)+1)
+	for s := range entries {
 		suffixes = append(suffixes, s)
 	}
 	suffixes = append(suffixes, "")
 	slices.SortFunc(suffixes, compareReversedBytes)
 
-	suffixToID := make(map[string]int32, len(suffixes))
 	toSuffixID := make(map[int64]int32, len(suffixes))
+	matchEnds := make([][]int, len(suffixes))
 	var ends []int
 	numPieces := int32(0)
 
-	for _, suf := range suffixes {
-		suffixToID[suf] = numPieces
+	for si, suf := range suffixes {
 		if suf == "" {
+			entries[""] = sufEntry{score: math.NaN(), tokenID: -1, id: numPieces}
 			numPieces++
 			continue
 		}
+		e := entries[suf]
+		e.id = numPieces
+		entries[suf] = e
+
 		ends = prefixByteEnds(suf, ends)
 		firstRune, _ := utf8.DecodeRuneInString(suf[:ends[0]])
 		rest := suf[ends[0]:]
-		pieceCode := (int64(firstRune) << 32) | int64(suffixToID[rest])
+		pieceCode := (int64(firstRune) << 32) | int64(entries[rest].id)
 		toSuffixID[pieceCode] = numPieces
 
-		count := int32(1) // sentinel row
-		for _, e := range ends {
-			if _, ok := suffixToScore[suf[:e]]; ok {
-				count++
+		var hits []int
+		for pLen := len(ends); pLen > 0; pLen-- {
+			ep := ends[pLen-1]
+			if _, ok := entries[suf[:ep]]; ok {
+				hits = append(hits, pLen)
 			}
 		}
-		numPieces += count
+		matchEnds[si] = hits
+		numPieces += int32(len(hits) + 1)
 	}
 
 	table := make([]tableRow, numPieces)
 	idx := 0
-	for _, suf := range suffixes {
-		ends = prefixByteEnds(suf, ends)
-		for pLen := len(ends); pLen > 0; pLen-- {
+	for si, suf := range suffixes {
+		if suf != "" {
+			ends = prefixByteEnds(suf, ends)
+		}
+		for _, pLen := range matchEnds[si] {
 			piece := suf[:ends[pLen-1]]
-			sc, ok := suffixToScore[piece]
-			if !ok {
-				continue
-			}
-			tid := int32(-1)
-			if id, exists := tokenToID[piece]; exists {
-				tid = id
-			}
+			pe := entries[piece]
 			qScore := invalidScore
-			if !math.IsNaN(sc) && !math.IsInf(sc, 0) {
-				qScore = int32(math.Round(sc * 1e4))
+			if !math.IsNaN(pe.score) && !math.IsInf(pe.score, 0) {
+				qScore = int32(math.Round(pe.score * 1e4))
 			}
 			table[idx] = tableRow{
 				pieceLen: int32(pLen),
-				tokenID:  tid,
+				tokenID:  pe.tokenID,
 				score:    qScore,
-				pieceID:  suffixToID[piece],
+				pieceID:  pe.id,
 			}
 			idx++
 		}
@@ -176,11 +179,11 @@ func Build(tokens []string, scores []float32, tokenTypes []int32, cfg gguf.PLaMo
 		return nil, fmt.Errorf("invalid vocab slices: tokens=%d scores=%d", len(tokens), len(scores))
 	}
 	var byteTokens [256]int32
-	suffixToScore, tokenToID, err := buildSuffixMaps(tokens, scores, tokenTypes, &byteTokens)
+	entries, err := buildSuffixEntries(tokens, scores, tokenTypes, &byteTokens)
 	if err != nil {
 		return nil, err
 	}
-	toSuffixID, table := buildAhoCorasickTable(suffixToScore, tokenToID)
+	toSuffixID, table := buildAhoCorasickTable(entries)
 	breakSpaces := cfg.BreakSpaces
 	if breakSpaces <= 0 {
 		breakSpaces = 2

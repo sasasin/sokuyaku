@@ -50,9 +50,9 @@ func BuildRoPETable(headDim, maxPos int, base float64, useYaRN bool, cfg gguf.PL
 	for pos := range maxPos {
 		off := pos * dH
 		for i := range dH {
-			ang := float64(pos) * invFreq[i]
-			cosTbl[off+i] = float32(math.Cos(ang) * mscale)
-			sinTbl[off+i] = float32(math.Sin(ang) * mscale)
+			s, c := math.Sincos(float64(pos) * invFreq[i])
+			cosTbl[off+i] = float32(c * mscale)
+			sinTbl[off+i] = float32(s * mscale)
 		}
 	}
 	return RoPETable{MaxPos: maxPos, HalfDim: dH, Cos: cosTbl, Sin: sinTbl}

@@ -21,11 +21,12 @@ const prefillMaxT = 64
 
 // Options configures loading a PLaMo 3 Translate model on Vulkan.
 type Options struct {
-	ModelPath     string
-	GPUSpec       string
-	MaxContext    int
-	MaxBatch      int
-	EnableGPUProf bool
+	ModelPath         string
+	GPUSpec           string
+	MaxContext        int
+	MaxBatch          int
+	EnableGPUProf     bool
+	EnablePrefixCache bool
 }
 
 type scratchBuffers struct {
@@ -53,25 +54,26 @@ type scratchBuffers struct {
 
 // Engine executes single-stream or batched (B=1..MaxBatch) PLaMo-3 Q4_K_M inference on Vulkan.
 type Engine struct {
-	Config    gguf.PLaMo3Config
-	Tokenizer *tokenizer.Tokenizer
-	MaxCtx    int
-	MaxBatch  int
-	ctx       *vk.Context
-	pipes     *Pipelines
-	pool      *vk.CommandPool
-	cb        *vk.CommandBuffer
-	weights   *vk.Buffer
-	kvBuf     *vk.Buffer
-	scratch   scratchBuffers
-	tokEmbd   gpuTensor
-	outNorm   uint64
-	output    gpuTensor
-	layers    []gpuLayer
-	rope      ropeAddrs
-	gpuProf   *GPUProfiler
-	loadProf  profile.LoadProfile
-	gf        *gguf.File
+	Config      gguf.PLaMo3Config
+	Tokenizer   *tokenizer.Tokenizer
+	MaxCtx      int
+	MaxBatch    int
+	ctx         *vk.Context
+	pipes       *Pipelines
+	pool        *vk.CommandPool
+	cb          *vk.CommandBuffer
+	weights     *vk.Buffer
+	kvBuf       *vk.Buffer
+	scratch     scratchBuffers
+	tokEmbd     gpuTensor
+	outNorm     uint64
+	output      gpuTensor
+	layers      []gpuLayer
+	rope        ropeAddrs
+	prefixCache *prefixCache
+	gpuProf     *GPUProfiler
+	loadProf    profile.LoadProfile
+	gf          *gguf.File
 }
 
 func resolveGPUProfOpt(opt bool) bool {
@@ -264,6 +266,13 @@ func LoadModel(opts Options) (*Engine, error) {
 		e.Close()
 		return nil, err
 	}
+	if opts.EnablePrefixCache {
+		e.prefixCache, err = newPrefixCache(e.ctx, e.Config)
+		if err != nil {
+			e.Close()
+			return nil, err
+		}
+	}
 	e.loadProf.WeightUploadMS = float64(time.Since(tUp).Microseconds()) / 1000.0
 	return e, nil
 }
@@ -306,7 +315,11 @@ func (e *Engine) Pipelines() *Pipelines {
 }
 
 func (e *Engine) destroyBuffers() {
-	for _, b := range []*vk.Buffer{e.scratch.hostLogit, e.scratch.hostOut, e.scratch.hostMeta, e.scratch.buf, e.kvBuf, e.weights} {
+	var pcBuf *vk.Buffer
+	if e.prefixCache != nil {
+		pcBuf = e.prefixCache.buf
+	}
+	for _, b := range []*vk.Buffer{pcBuf, e.scratch.hostLogit, e.scratch.hostOut, e.scratch.hostMeta, e.scratch.buf, e.kvBuf, e.weights} {
 		if b != nil {
 			e.ctx.DestroyBuffer(b)
 		}
