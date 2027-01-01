@@ -36,6 +36,8 @@ type Pipelines struct {
 	argmaxStage2Batch       *vk.ComputePipeline
 	coopMatMulQ4K           *vk.ComputePipeline
 	coopMatMulQ6K           *vk.ComputePipeline
+	coopMatMulQ4K128x128    *vk.ComputePipeline
+	coopMatMulQ6K128x128    *vk.ComputePipeline
 	coopMMVQQ4K             *vk.ComputePipeline
 	coopMMVQQ6K             *vk.ComputePipeline
 	flashAttnPrefill        *vk.ComputePipeline
@@ -298,6 +300,20 @@ func initPipelinesPrefill(ctx *vk.Context, p *Pipelines) error {
 	ctx.SetPipelineName(p.coopMatMulQ6K, "coop_matmul_q6k")
 	p.named = append(p.named, p.coopMatMulQ6K)
 
+	if p.coopMatMulQ4K128x128, err = ctx.CreateComputePipeline(spirv.BuildCoopMatMulQ4K128x128(), uint32(unsafe.Sizeof(cmPC)), 32); err != nil {
+		return fmt.Errorf("create coop_matmul_q4k_128x128: %w", err)
+	}
+	p.coopMatMulQ4K128x128.Name = "coop_matmul_q4k_128x128"
+	ctx.SetPipelineName(p.coopMatMulQ4K128x128, "coop_matmul_q4k_128x128")
+	p.named = append(p.named, p.coopMatMulQ4K128x128)
+
+	if p.coopMatMulQ6K128x128, err = ctx.CreateComputePipeline(spirv.BuildCoopMatMulQ6K128x128(), uint32(unsafe.Sizeof(cmPC)), 32); err != nil {
+		return fmt.Errorf("create coop_matmul_q6k_128x128: %w", err)
+	}
+	p.coopMatMulQ6K128x128.Name = "coop_matmul_q6k_128x128"
+	ctx.SetPipelineName(p.coopMatMulQ6K128x128, "coop_matmul_q6k_128x128")
+	p.named = append(p.named, p.coopMatMulQ6K128x128)
+
 	if p.coopMMVQQ4K, err = ctx.CreateComputePipeline(spirv.BuildCoopMMVQQ4K(), uint32(unsafe.Sizeof(cmPC)), 32); err != nil {
 		return fmt.Errorf("create coop_mmvq_q4k: %w", err)
 	}
@@ -375,6 +391,8 @@ func (p *Pipelines) Close() {
 	p.argmaxStage2Batch = nil
 	p.coopMatMulQ4K = nil
 	p.coopMatMulQ6K = nil
+	p.coopMatMulQ4K128x128 = nil
+	p.coopMatMulQ6K128x128 = nil
 	p.coopMMVQQ4K = nil
 	p.coopMMVQQ6K = nil
 	p.flashAttnPrefill = nil

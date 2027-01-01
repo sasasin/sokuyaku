@@ -81,6 +81,16 @@ func (c *coopMMVQCtx) loadXTile16Vec4(xV4, kBase, cols, batchT uint32) {
 	})
 }
 
+type q4kHdrRegs struct {
+	d, dmin, s0, s1, s2 uint32
+}
+
+type coopMMVQ4KPartArgs struct {
+	bufs                                   q4kSoABufs
+	wgRowBase, rows, nBlocks, blkIdx, part uint32
+	hdrs                                   [4]q4kHdrRegs
+}
+
 func (c *coopMMVQCtx) loadQ4KBlockHeaders32(bufs q4kSoABufs, wgRowBase, rows, nBlocks, blkIdx uint32) [4]q4kHdrRegs {
 	kb := c.kb
 	subID := kb.Shr(kb.LocalIdx(), kb.C5)
@@ -114,7 +124,7 @@ func (c *coopMMVQCtx) loadQ4KBlockHeaders32(bufs q4kSoABufs, wgRowBase, rows, nB
 	return hdrs
 }
 
-func (c *coopMMVQCtx) loadQ4KTileW32Packed(a coopQ4KPartArgs) {
+func (c *coopMMVQCtx) loadQ4KTileW32Packed(a coopMMVQ4KPartArgs) {
 	kb := c.kb
 	subID := kb.Shr(kb.LocalIdx(), kb.C5)
 	lane := kb.SubLane()
@@ -293,7 +303,7 @@ func buildCoopMMVQ(isQ6K bool) []uint32 {
 			if isQ6K {
 				c.loadQ6KTileW32Packed(coopQ6KPartArgs{bufs: q6Bufs, wgRowBase: wgRowBase, rows: rows, nBlocks: nBlocks, blkIdx: blkIdx, part: cp})
 			} else {
-				c.loadQ4KTileW32Packed(coopQ4KPartArgs{bufs: q4Bufs, wgRowBase: wgRowBase, rows: rows, nBlocks: nBlocks, blkIdx: blkIdx, part: cp, hdrs: hdrs})
+				c.loadQ4KTileW32Packed(coopMMVQ4KPartArgs{bufs: q4Bufs, wgRowBase: wgRowBase, rows: rows, nBlocks: nBlocks, blkIdx: blkIdx, part: cp, hdrs: hdrs})
 			}
 			kb.WorkgroupBarrier()
 			c.emitWMMA1x1(vAcc, subRowOff)

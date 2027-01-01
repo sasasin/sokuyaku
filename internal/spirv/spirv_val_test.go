@@ -41,6 +41,8 @@ func allProdKernelCases() []prodKernelCase {
 		{"argmax_stage2_batch", BuildArgmaxStage2Batch, ArgmaxStage2PC{}},
 		{"coop_matmul_q4k", BuildCoopMatMulQ4K, CoopMatMulPC{}},
 		{"coop_matmul_q6k", BuildCoopMatMulQ6K, CoopMatMulPC{}},
+		{"coop_matmul_q4k_128x128", BuildCoopMatMulQ4K128x128, CoopMatMulPC{}},
+		{"coop_matmul_q6k_128x128", BuildCoopMatMulQ6K128x128, CoopMatMulPC{}},
 		{"coop_mmvq_q4k", BuildCoopMMVQQ4K, CoopMatMulPC{}},
 		{"coop_mmvq_q6k", BuildCoopMMVQQ6K, CoopMatMulPC{}},
 		{"flash_attn_prefill", BuildFlashAttnPrefill, FlashAttnPrefillPC{}},
