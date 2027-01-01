@@ -11,14 +11,27 @@ import (
 
 func (e *Engine) recordCoopMatMul(cb *vk.CommandBuffer, w gpuTensor, xBDA, yBDA uint64, batchT uint32) error {
 	gx := (w.rows + 63) / 64
-	gy := (batchT + 63) / 64
 	pc := spirv.CoopMatMulPC{AddrW: w.bda, AddrX: xBDA, AddrY: yBDA, Rows: w.rows, Cols: w.cols, BatchT: batchT}
+	use128 := batchT >= 128 && e.pipes.coopMatMulQ4K128x128 != nil && e.pipes.coopMatMulQ6K128x128 != nil
+	gy := (batchT + 63) / 64
+	if use128 {
+		gx = (w.rows + 127) / 128
+		gy = (batchT + 127) / 128
+	}
 	switch w.typ {
 	case gguf.TypeQ4_K:
-		e.ctx.CmdBindDispatch(cb, e.pipes.coopMatMulQ4K, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), [3]uint32{gx, gy, 1})
+		pipe := e.pipes.coopMatMulQ4K
+		if use128 {
+			pipe = e.pipes.coopMatMulQ4K128x128
+		}
+		e.ctx.CmdBindDispatch(cb, pipe, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), [3]uint32{gx, gy, 1})
 		return nil
 	case gguf.TypeQ6_K:
-		e.ctx.CmdBindDispatch(cb, e.pipes.coopMatMulQ6K, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), [3]uint32{gx, gy, 1})
+		pipe := e.pipes.coopMatMulQ6K
+		if use128 {
+			pipe = e.pipes.coopMatMulQ6K128x128
+		}
+		e.ctx.CmdBindDispatch(cb, pipe, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), [3]uint32{gx, gy, 1})
 		return nil
 	default:
 		return fmt.Errorf("unsupported CoopMat tensor type %s", w.typ)
