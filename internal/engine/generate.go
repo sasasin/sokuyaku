@@ -54,22 +54,39 @@ func recordGenProfile(p *profile.SessionProfile, promptLen int, res *GenerateRes
 }
 
 func (e *Engine) prefillPrompt(ctx context.Context, promptIDs []int32) (int32, error) {
-	if e.HasCoopMat() && len(promptIDs) >= 2 {
-		if ctx.Err() != nil {
-			return 0, ctx.Err()
+	startPos := 0
+	if e.prefixCache != nil {
+		if idx, matchLen := e.matchPrefix(promptIDs); idx >= 0 {
+			if err := e.copyPrefixLayers(idx, matchLen, 0, false); err != nil {
+				return 0, err
+			}
+			startPos = matchLen
 		}
-		return e.ForwardPrefill(promptIDs, 0, 0, false, true)
 	}
+	suffix := promptIDs[startPos:]
 	var nextTok int32
 	var err error
-	for pos, tok := range promptIDs {
+	if e.HasCoopMat() && len(suffix) >= 2 {
 		if ctx.Err() != nil {
 			return 0, ctx.Err()
 		}
-		nextTok, err = e.ForwardStepEx(tok, pos, false, pos == len(promptIDs)-1)
-		if err != nil {
-			return 0, err
+		nextTok, err = e.ForwardPrefill(suffix, startPos, 0, false, true)
+	} else {
+		for i, tok := range suffix {
+			if ctx.Err() != nil {
+				return 0, ctx.Err()
+			}
+			nextTok, err = e.ForwardStepEx(tok, startPos+i, false, i == len(suffix)-1)
+			if err != nil {
+				return 0, err
+			}
 		}
+	}
+	if err != nil {
+		return 0, err
+	}
+	if e.prefixCache != nil && startPos == 0 {
+		e.storePrefix(promptIDs, 0)
 	}
 	return nextTok, nil
 }

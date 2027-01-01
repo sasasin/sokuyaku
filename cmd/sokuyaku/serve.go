@@ -35,10 +35,11 @@ func runServe(opts cliOpts) int {
 
 	fmt.Fprintf(os.Stderr, "loading %s ...\n", modelPath)
 	eng, err := engine.LoadModel(engine.Options{
-		ModelPath:  modelPath,
-		GPUSpec:    opts.gpu,
-		MaxContext: opts.maxCtx,
-		MaxBatch:   engine.MaxBatchLimit,
+		ModelPath:         modelPath,
+		GPUSpec:           opts.gpu,
+		MaxContext:        opts.maxCtx,
+		MaxBatch:          engine.MaxBatchLimit,
+		EnablePrefixCache: true,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ERROR: engine init failed: %v\n", err)

@@ -119,6 +119,34 @@ func (s *BatchScheduler) finishReq(r *schedReq, err error) {
 	r.done <- schedOutcome{res: r.res, err: err}
 }
 
+func (s *BatchScheduler) prefillAdmittedReq(r *schedReq) bool {
+	if !s.eng.HasCoopMat() || len(r.req.PromptIDs) < 2 {
+		return true
+	}
+	startPos := 0
+	if s.eng.prefixCache != nil {
+		if idx, matchLen := s.eng.matchPrefix(r.req.PromptIDs); idx >= 0 {
+			if err := s.eng.copyPrefixLayers(idx, matchLen, r.slot, false); err == nil {
+				startPos = min(matchLen, len(r.req.PromptIDs)-1)
+			}
+		}
+	}
+	prefix := r.req.PromptIDs[startPos : len(r.req.PromptIDs)-1]
+	if len(prefix) > 0 {
+		if _, err := s.eng.ForwardPrefill(prefix, startPos, r.slot, false, false); err != nil {
+			s.freeSlots = append(s.freeSlots, r.slot)
+			s.finishReq(r, err)
+			return false
+		}
+		if s.eng.prefixCache != nil && startPos == 0 {
+			s.eng.storePrefix(r.req.PromptIDs[:len(r.req.PromptIDs)-1], r.slot)
+		}
+	}
+	r.prefillIdx = len(r.req.PromptIDs) - 1
+	r.pos = r.prefillIdx
+	return true
+}
+
 func (s *BatchScheduler) pruneAndAdmit(active []*schedReq) ([]*schedReq, bool) {
 	kept := active[:0]
 	for _, r := range active {
@@ -163,17 +191,9 @@ func (s *BatchScheduler) pruneAndAdmit(active []*schedReq) ([]*schedReq, bool) {
 	}
 	s.mu.Unlock()
 	for _, r := range admitted {
-		if s.eng.HasCoopMat() && len(r.req.PromptIDs) >= 2 {
-			prefix := r.req.PromptIDs[:len(r.req.PromptIDs)-1]
-			if _, err := s.eng.ForwardPrefill(prefix, 0, r.slot, false, false); err != nil {
-				s.freeSlots = append(s.freeSlots, r.slot)
-				s.finishReq(r, err)
-				continue
-			}
-			r.prefillIdx = len(prefix)
-			r.pos = len(prefix)
+		if s.prefillAdmittedReq(r) {
+			active = append(active, r)
 		}
-		active = append(active, r)
 	}
 	return active, false
 }

@@ -22,6 +22,8 @@ type gpuLayer struct {
 	kvCap       uint32
 	kvWindow    uint32
 	kvSlotBytes uint64
+	kvBufKOff   uint64
+	kvBufVOff   uint64
 	attnNorm    uint64
 	wqkv        gpuTensor
 	qNorm       uint64
@@ -160,34 +162,57 @@ func uploadItemsChunked(ctx *vk.Context, pool *vk.CommandPool, items []uploadIte
 		ctx.DestroyBuffer(devBuf)
 		return nil, err
 	}
-	for _, it := range items {
-		if err := copyItemChunked(ctx, cb, staging, dst, devBuf, it); err != nil {
-			ctx.DestroyBuffer(devBuf)
-			return nil, err
-		}
+	if err := copyItemsCoalesced(ctx, cb, staging, dst, devBuf, items); err != nil {
+		ctx.DestroyBuffer(devBuf)
+		return nil, err
 	}
 	return devBuf, nil
 }
 
-func copyItemChunked(ctx *vk.Context, cb *vk.CommandBuffer, staging *vk.Buffer, stagingSlice []byte, devBuf *vk.Buffer, it uploadItem) error {
-	chunkCap := uint64(len(stagingSlice))
-	for copied := uint64(0); copied < uint64(len(it.raw)); {
-		n := min(chunkCap, uint64(len(it.raw))-copied)
-		copy(stagingSlice[:n], it.raw[copied:copied+n])
-		if err := ctx.BeginCmd(cb, vk.CmdUsageOneTime); err != nil {
-			return err
-		}
-		ctx.CmdCopyBuffer(cb, staging, 0, devBuf, it.off+copied, n)
-		ctx.CmdBarrierAll(cb)
-		if err := ctx.EndCmd(cb); err != nil {
-			return err
-		}
-		if err := ctx.SubmitAndWait(0, cb); err != nil {
-			return err
-		}
-		copied += n
+func flushStagingBatch(ctx *vk.Context, cb *vk.CommandBuffer, staging, devBuf *vk.Buffer, copies [][3]uint64) error {
+	if len(copies) == 0 {
+		return nil
 	}
-	return nil
+	if err := ctx.BeginCmd(cb, vk.CmdUsageOneTime); err != nil {
+		return err
+	}
+	for _, c := range copies {
+		ctx.CmdCopyBuffer(cb, staging, c[0], devBuf, c[1], c[2])
+	}
+	ctx.CmdBarrierAll(cb)
+	if err := ctx.EndCmd(cb); err != nil {
+		return err
+	}
+	return ctx.SubmitAndWait(0, cb)
+}
+
+func copyItemsCoalesced(ctx *vk.Context, cb *vk.CommandBuffer, staging *vk.Buffer, stagingSlice []byte, devBuf *vk.Buffer, items []uploadItem) error {
+	chunkCap := uint64(len(stagingSlice))
+	var used uint64
+	var pending [][3]uint64
+
+	flush := func() error {
+		err := flushStagingBatch(ctx, cb, staging, devBuf, pending)
+		pending = pending[:0]
+		used = 0
+		return err
+	}
+
+	for _, it := range items {
+		for copied := uint64(0); copied < uint64(len(it.raw)); {
+			if used == chunkCap {
+				if err := flush(); err != nil {
+					return err
+				}
+			}
+			n := min(chunkCap-used, uint64(len(it.raw))-copied)
+			copy(stagingSlice[used:used+n], it.raw[copied:copied+n])
+			pending = append(pending, [3]uint64{used, it.off + copied, n})
+			used += n
+			copied += n
+		}
+	}
+	return flush()
 }
 
 func assembleLayers(cfg gguf.PLaMo3Config, tmap map[string]gpuTensor, kvBase uint64, maxCtx, maxBatch int) ([]gpuLayer, uint64) {
@@ -214,6 +239,8 @@ func assembleLayers(cfg gguf.PLaMo3Config, tmap map[string]gpuTensor, kvBase uin
 			kvCap:       kvCap,
 			kvWindow:    kvWin,
 			kvSlotBytes: slotBytes,
+			kvBufKOff:   kOff - kvBase,
+			kvBufVOff:   vOff - kvBase,
 			attnNorm:    tmap[pfx+"attn_norm.weight"].bda,
 			wqkv:        tmap[pfx+"attn_qkv.weight"],
 			qNorm:       tmap[pfx+"attn_q_norm.weight"].bda,
