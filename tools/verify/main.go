@@ -1,0 +1,122 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+func cmdGate(args []string) int {
+	fast := false
+	envCheck := false
+	for _, arg := range args {
+		switch arg {
+		case "--fast":
+			fast = true
+		case "--env-check":
+			envCheck = true
+		}
+	}
+
+	steps := []stepSpec{
+		{name: "vet", args: []string{"go", "vet", "./..."}},
+		{name: "short", args: []string{"go", "test", "-short", "-count=1", "./..."}},
+	}
+	if envCheck {
+		steps = append([]stepSpec{
+			{name: "env_fingerprint", args: []string{"sh", "-c", "go version && (command -v spirv-val >/dev/null 2>&1 && spirv-val --version | head -n 1 || echo spirv-val=missing) && (ldconfig -p 2>/dev/null | grep -m1 libvulkan.so.1 || echo libvulkan=unknown)"}},
+		}, steps...)
+		if _, err := os.Stat(filepath.Join("internal", "vk")); err == nil {
+			steps = append(steps, stepSpec{name: "vk", args: []string{"go", "test", "-v", "-count=1", "./internal/vk/..."}})
+		}
+		if _, err := os.Stat(filepath.Join("internal", "spirv")); err == nil {
+			steps = append(steps, stepSpec{name: "spirv", args: []string{"go", "test", "-v", "-count=1", "./internal/spirv/..."}})
+		}
+		return runSteps("gate-env-check", false, steps)
+	}
+	if !fast {
+		if _, err := os.Stat(filepath.Join("internal", "vk")); err == nil {
+			steps = append(steps, stepSpec{name: "vk", args: []string{"go", "test", "-v", "-count=1", "./internal/vk/..."}})
+		}
+		if _, err := os.Stat(filepath.Join("internal", "spirv")); err == nil {
+			steps = append(steps, stepSpec{name: "spirv", args: []string{"go", "test", "-v", "-count=1", "./internal/spirv/..."}})
+		}
+	}
+	mode := "gate"
+	if fast {
+		mode = "gate-fast"
+	}
+	return runSteps(mode, false, steps)
+}
+
+func cmdBench(args []string) int {
+	prof := false
+	for _, arg := range args {
+		if arg == "--prof" {
+			prof = true
+		}
+	}
+	env := []string{"SOKUYAKU_GPUPROF=0"}
+	mode := "bench"
+	if prof {
+		mode = "bench-prof"
+		env = []string{"SOKUYAKU_GPUPROF=1"}
+	}
+	steps := []stepSpec{
+		{name: "short", args: []string{"go", "test", "-short", "-count=1", "./..."}, env: env},
+	}
+	if strings.EqualFold(mode, "bench-prof") {
+		if _, err := os.Stat(filepath.Join("internal", "engine")); err == nil {
+			steps = append(steps, stepSpec{
+				name: "engine_prof",
+				args: []string{"go", "test", "-v", "-count=1", "-run", "TestPipelineStaticStats", "./internal/engine/..."},
+				env:  env,
+			})
+		}
+	}
+	return runSteps(mode, prof, steps)
+}
+
+func cmdReport(args []string) int {
+	if len(args) == 3 && args[0] == "--diff" {
+		out, err := formatDiff(args[1], args[2])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ERROR %v\n", err)
+			return 1
+		}
+		fmt.Print(out)
+		return 0
+	}
+	latest := filepath.Join("verifylogs", "latest")
+	data, err := os.ReadFile(filepath.Join(latest, "summary.md"))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ERROR reading %s/summary.md: %v\n", latest, err)
+		return 1
+	}
+	fmt.Print(string(data))
+	return 0
+}
+
+func usage() {
+	fmt.Fprintln(os.Stderr, "usage: go run ./tools/verify <gate [--fast | --env-check] | bench [--prof] | report [--diff BASE CUR]>")
+}
+
+func main() {
+	_ = loadDotEnv(".env")
+	if len(os.Args) < 2 {
+		usage()
+		os.Exit(2)
+	}
+	switch os.Args[1] {
+	case "gate":
+		os.Exit(cmdGate(os.Args[2:]))
+	case "bench":
+		os.Exit(cmdBench(os.Args[2:]))
+	case "report":
+		os.Exit(cmdReport(os.Args[2:]))
+	default:
+		usage()
+		os.Exit(2)
+	}
+}
