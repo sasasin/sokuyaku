@@ -11,7 +11,7 @@
 
 - Linux（x86-64）および Vulkan 1.3 以上対応ドライバ（`libvulkan.so.1`）
 - Subgroup Size 32（Wave32 / Warp 32）・Buffer Device Address・Vulkan Memory Model・Synchronization2 対応 GPU
-- ビルド時：Go 1.24 以上、C コンパイラ（`gcc` 等）
+- ビルド時：Go 1.26 以上、C コンパイラ（`gcc` 等）
 - モデル取得時：`uv`（`uvx hf download` を使用する場合）
 
 ## セットアップ
@@ -55,6 +55,12 @@ echo "The sensor did not respond within the timeout window." | sokuyaku
 echo "Hello world." | sokuyaku --model 2b --from en --to ja --form plain -o out.txt
 echo "こんにちは。" | sokuyaku --model 8b --to en --output out_en.txt
 
+# ローカルファイル / URL 翻訳（HTML / TXT / PDF / Markdown 自動判定、コードブロック・画像・インラインコード保持）
+sokuyaku README.md -o README.ja.md
+sokuyaku https://example.com/article.html --format same -o article.ja.html
+sokuyaku https://example.com/article.html --format markdown -o article.ja.md
+sokuyaku paper.pdf -o paper.ja.md
+
 # ステージ別プロファイル・pprof 出力
 echo "Hello world." | sokuyaku --profile --cpuprofile cpu.prof --memprofile mem.prof
 
@@ -89,6 +95,7 @@ sokuyaku --help
 - `--from`: 翻訳元言語コード（省略時は自動検出）
 - `--to`: 翻訳先言語コード（既定: `ja`）
 - `--form`: 日本語出力の文体（`plain` / `polite`）
+- `--format`: 出力形式（`same` 既定・PDF 入力時は自動で `markdown` / `markdown`）
 - `-o`, `--output`: 翻訳結果の出力先ファイルパス（省略時は標準出力）
 - `--max-tokens`: 最大生成トークン数（既定: `2048`）
 - `--listen`: `serve` の待受アドレス（既定: `127.0.0.1:8080`）

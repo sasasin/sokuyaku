@@ -114,3 +114,20 @@ DEALINGS IN THE MATERIALS.
 - **License**: MIT License
 - **Copyright**: `Copyright (c) 2019 Yusuke Inuzuka`
 - **Usage**: Pure-Go Markdown AST parser and renderer used exclusively inside `internal/docconv/`.
+
+---
+
+## JohannesKaufmann/html-to-markdown/v2
+
+- **Repository**: https://github.com/JohannesKaufmann/html-to-markdown
+- **License**: MIT License
+- **Copyright**: `Copyright (c) 2018 Johannes Kaufmann`
+- **Usage**: Pure-Go HTML-to-Markdown converter used exclusively inside `internal/docconv/` (along with its pure-Go transitive dependencies `github.com/JohannesKaufmann/dom`, `golang.org/x/net`, and `github.com/rivo/uniseg`).
+
+---
+
+## dslipak/pdf
+
+- **Repository**: https://github.com/dslipak/pdf
+- **License**: BSD-3-Clause License
+- **Usage**: Pure-Go PDF text extractor (no CGO) used exclusively inside `internal/docconv/`.

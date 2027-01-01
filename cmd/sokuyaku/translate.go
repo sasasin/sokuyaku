@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/sasasin/sokuyaku/internal/docconv"
 	"github.com/sasasin/sokuyaku/internal/engine"
 	"github.com/sasasin/sokuyaku/internal/modelpath"
 	"github.com/sasasin/sokuyaku/internal/pfml3"
@@ -92,23 +93,6 @@ func setupProfiles(opts cliOpts) (stop func(), err error) {
 	}, nil
 }
 
-func preparePrompt(opts cliOpts, in io.Reader) (string, error) {
-	raw, err := io.ReadAll(in)
-	if err != nil {
-		return "", fmt.Errorf("read stdin failed: %w", err)
-	}
-	text := strings.TrimSpace(string(raw))
-	if text == "" {
-		return "", fmt.Errorf("入力テキストが空です（stdin に翻訳対象テキストを渡してください）")
-	}
-	return pfml3.BuildPrompt(pfml3.Request{
-		Text:       text,
-		SourceLang: opts.from,
-		TargetLang: opts.to,
-		Form:       opts.form,
-	})
-}
-
 func writeOutputFile(path, content string) error {
 	data := content
 	if data != "" && !strings.HasSuffix(data, "\n") {
@@ -118,6 +102,77 @@ func writeOutputFile(path, content string) error {
 		return fmt.Errorf("write output %s: %w", path, err)
 	}
 	return nil
+}
+
+func makeDocTranslator(eng *engine.Engine, opts cliOpts, sp *profile.SessionProfile) docconv.TranslateFunc {
+	return func(ctx context.Context, chunk string) (string, error) {
+		prompt, err := pfml3.BuildPrompt(pfml3.Request{
+			Text:       chunk,
+			SourceLang: opts.from,
+			TargetLang: opts.to,
+			Form:       opts.form,
+		})
+		if err != nil {
+			return "", err
+		}
+		tEnc := time.Now()
+		promptIDs := eng.Tokenizer.Encode(prompt, true)
+		sp.Tokenize.EncodeCalls++
+		sp.Tokenize.EncodeTokens += int64(len(promptIDs))
+		sp.Tokenize.EncodeMS += float64(time.Since(tEnc).Microseconds()) / 1000.0
+
+		return runGenerateLoop(ctx, eng, promptIDs, opts, nil, sp)
+	}
+}
+
+func runDocumentTranslate(ctx context.Context, opts cliOpts, src *docconv.Source, out io.Writer, sp *profile.SessionProfile, tWall time.Time) int {
+	if _, err := docconv.ResolveOutputFormat(src.Format, opts.format); err != nil {
+		fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
+		return 1
+	}
+	modelPath, err := modelpath.Resolve(modelpath.Options{
+		Size:      opts.model,
+		ModelPath: opts.modelPath,
+		ModelDir:  opts.modelDir,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
+		return 1
+	}
+	eng, err := engine.LoadModel(engine.Options{
+		ModelPath:         modelPath,
+		GPUSpec:           opts.gpu,
+		MaxContext:        opts.maxCtx,
+		EnablePrefixCache: true,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ERROR: engine init failed: %v\n", err)
+		return 1
+	}
+	defer eng.Close()
+	sp.Load = eng.LoadProfile()
+
+	translated, _, err := docconv.TranslateDocument(ctx, src, opts.format, makeDocTranslator(eng, opts, sp), &sp.DocConv)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ERROR: translation failed: %v\n", err)
+		return 1
+	}
+	if opts.output != "" {
+		if err := writeOutputFile(opts.output, translated); err != nil {
+			fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
+			return 1
+		}
+	} else {
+		_, _ = io.WriteString(out, translated)
+		if translated != "" && !strings.HasSuffix(translated, "\n") {
+			_, _ = io.WriteString(out, "\n")
+		}
+	}
+	sp.TotalWallMS = float64(time.Since(tWall).Microseconds()) / 1000.0
+	if opts.showProfile {
+		fmt.Fprint(os.Stderr, sp.FormatSummary())
+	}
+	return 0
 }
 
 func runGenerateLoop(ctx context.Context, eng *engine.Engine, promptIDs []int32, opts cliOpts, sink io.Writer, sp *profile.SessionProfile) (string, error) {
@@ -184,12 +239,37 @@ func runTranslate(opts cliOpts, in io.Reader, out io.Writer) int {
 	}
 	defer stopProf()
 
-	prompt, err := preparePrompt(opts, in)
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+
+	var sp profile.SessionProfile
+	src, err := docconv.LoadSource(ctx, opts.input, in, &sp.DocConv)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
 		return 1
 	}
+	if src.Format != docconv.FormatPDF && strings.TrimSpace(string(src.Bytes)) == "" {
+		fmt.Fprintf(os.Stderr, "ERROR: 入力テキストが空です\n")
+		return 1
+	}
+	// Stream directly to stdout for plain-text single-chunk stdin invocations.
+	if src.Kind == docconv.KindStdin && src.Format == docconv.FormatText && opts.output == "" && len([]rune(string(src.Bytes))) <= 2400 && !strings.Contains(string(src.Bytes), "\n\n") {
+		prompt, err := pfml3.BuildPrompt(pfml3.Request{
+			Text:       strings.TrimSpace(string(src.Bytes)),
+			SourceLang: opts.from,
+			TargetLang: opts.to,
+			Form:       opts.form,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
+			return 1
+		}
+		return runStreamPlainStdin(ctx, opts, prompt, out, &sp, tWall)
+	}
+	return runDocumentTranslate(ctx, opts, src, out, &sp, tWall)
+}
 
+func runStreamPlainStdin(ctx context.Context, opts cliOpts, prompt string, out io.Writer, sp *profile.SessionProfile, tWall time.Time) int {
 	modelPath, err := modelpath.Resolve(modelpath.Options{
 		Size:      opts.model,
 		ModelPath: opts.modelPath,
@@ -199,7 +279,6 @@ func runTranslate(opts cliOpts, in io.Reader, out io.Writer) int {
 		fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
 		return 1
 	}
-
 	eng, err := engine.LoadModel(engine.Options{
 		ModelPath:  modelPath,
 		GPUSpec:    opts.gpu,
@@ -211,38 +290,21 @@ func runTranslate(opts cliOpts, in io.Reader, out io.Writer) int {
 	}
 	defer eng.Close()
 
-	var sp profile.SessionProfile
 	sp.Load = eng.LoadProfile()
-
 	tEnc := time.Now()
 	promptIDs := eng.Tokenizer.Encode(prompt, true)
 	sp.Tokenize.EncodeCalls = 1
 	sp.Tokenize.EncodeTokens = int64(len(promptIDs))
 	sp.Tokenize.EncodeMS = float64(time.Since(tEnc).Microseconds()) / 1000.0
 
-	var sink io.Writer
-	if opts.output == "" {
-		sink = out
-	}
-
-	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer cancel()
-
-	translated, err := runGenerateLoop(ctx, eng, promptIDs, opts, sink, &sp)
+	translated, err := runGenerateLoop(ctx, eng, promptIDs, opts, out, sp)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ERROR: translation failed: %v\n", err)
 		return 1
 	}
-
-	if opts.output != "" {
-		if err := writeOutputFile(opts.output, translated); err != nil {
-			fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
-			return 1
-		}
-	} else if translated != "" && !strings.HasSuffix(translated, "\n") {
+	if translated != "" && !strings.HasSuffix(translated, "\n") {
 		_, _ = io.WriteString(out, "\n")
 	}
-
 	sp.TotalWallMS = float64(time.Since(tWall).Microseconds()) / 1000.0
 	if opts.showProfile {
 		fmt.Fprint(os.Stderr, sp.FormatSummary())
