@@ -1,0 +1,240 @@
+package engine
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"time"
+)
+
+type schedOutcome struct {
+	res *GenerateResult
+	err error
+}
+
+type schedReq struct {
+	ctx        context.Context
+	req        GenerateRequest
+	stops      map[int32]bool
+	slot       int
+	prefillIdx int
+	pos        int
+	nextTok    int32
+	inDecode   bool
+	res        *GenerateResult
+	tStart     time.Time
+	tDecode    time.Time
+	done       chan schedOutcome
+}
+
+// BatchScheduler multiplexes concurrent Generate calls onto a single Engine using
+// continuous batching across up to eng.MaxBatch KV slots.
+type BatchScheduler struct {
+	eng       *Engine
+	mu        sync.Mutex
+	cond      *sync.Cond
+	pending   []*schedReq
+	freeSlots []int
+	closed    bool
+	wg        sync.WaitGroup
+}
+
+// NewBatchScheduler starts a continuous-batching scheduler loop owning GPU dispatch on eng.
+func NewBatchScheduler(eng *Engine) *BatchScheduler {
+	slots := make([]int, eng.MaxBatch)
+	for i := range eng.MaxBatch {
+		slots[i] = eng.MaxBatch - 1 - i // pop yields 0, 1, 2, ...
+	}
+	s := &BatchScheduler{
+		eng:       eng,
+		freeSlots: slots,
+	}
+	s.cond = sync.NewCond(&s.mu)
+	s.wg.Add(1)
+	go s.loop()
+	return s
+}
+
+// Engine returns the underlying Engine managed by this scheduler.
+func (s *BatchScheduler) Engine() *Engine { return s.eng }
+
+// Close stops the scheduler loop and waits for its goroutine to exit.
+func (s *BatchScheduler) Close() {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	s.cond.Broadcast()
+	s.mu.Unlock()
+	s.wg.Wait()
+}
+
+// Generate enqueues req and waits for completion or ctx cancellation.
+func (s *BatchScheduler) Generate(ctx context.Context, req GenerateRequest) (*GenerateResult, error) {
+	if len(req.PromptIDs) == 0 {
+		return nil, fmt.Errorf("prompt tokens must not be empty")
+	}
+	if req.MaxTokens <= 0 {
+		req.MaxTokens = 512
+	}
+	if len(req.PromptIDs)+req.MaxTokens > s.eng.MaxCtx {
+		return nil, fmt.Errorf("prompt (%d) + max_tokens (%d) exceeds max context (%d)", len(req.PromptIDs), req.MaxTokens, s.eng.MaxCtx)
+	}
+	stops := req.StopTokenIDs
+	if stops == nil {
+		stops = s.eng.defaultStopIDs()
+	}
+	sr := &schedReq{
+		ctx:   ctx,
+		req:   req,
+		stops: stops,
+		res:   &GenerateResult{FinishReason: "length"},
+		done:  make(chan schedOutcome, 1),
+	}
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("scheduler closed")
+	}
+	s.pending = append(s.pending, sr)
+	s.cond.Signal()
+	s.mu.Unlock()
+
+	out := <-sr.done
+	return out.res, out.err
+}
+
+func (s *BatchScheduler) finishReq(r *schedReq, err error) {
+	if r.res.PrefillMS == 0 && !r.tStart.IsZero() {
+		r.res.PrefillMS = float64(time.Since(r.tStart).Microseconds()) / 1000.0
+		r.res.TTFTMS = r.res.PrefillMS
+	}
+	if r.inDecode && !r.tDecode.IsZero() {
+		r.res.DecodeMS = float64(time.Since(r.tDecode).Microseconds()) / 1000.0
+	}
+	recordGenProfile(r.req.Profile, len(r.req.PromptIDs), r.res)
+	r.done <- schedOutcome{res: r.res, err: err}
+}
+
+func (s *BatchScheduler) pruneAndAdmit(active []*schedReq) ([]*schedReq, bool) {
+	kept := active[:0]
+	for _, r := range active {
+		if r.ctx.Err() != nil {
+			r.res.FinishReason = "cancelled"
+			s.freeSlots = append(s.freeSlots, r.slot)
+			s.finishReq(r, r.ctx.Err())
+			continue
+		}
+		kept = append(kept, r)
+	}
+	active = kept
+
+	s.mu.Lock()
+	for len(active) == 0 && len(s.pending) == 0 && !s.closed {
+		s.cond.Wait()
+	}
+	if s.closed && len(active) == 0 {
+		for _, r := range s.pending {
+			r.res.FinishReason = "cancelled"
+			s.finishReq(r, fmt.Errorf("scheduler closed"))
+		}
+		s.pending = nil
+		s.mu.Unlock()
+		return nil, true
+	}
+	for len(active) < s.eng.MaxBatch && len(s.pending) > 0 {
+		r := s.pending[0]
+		s.pending[0] = nil
+		s.pending = s.pending[1:]
+		if r.ctx.Err() != nil {
+			r.res.FinishReason = "cancelled"
+			s.finishReq(r, r.ctx.Err())
+			continue
+		}
+		n := len(s.freeSlots)
+		r.slot = s.freeSlots[n-1]
+		s.freeSlots = s.freeSlots[:n-1]
+		r.tStart = time.Now()
+		active = append(active, r)
+	}
+	s.mu.Unlock()
+	return active, false
+}
+
+func (s *BatchScheduler) advanceReq(r *schedReq, tok int32) bool {
+	r.pos++
+	if !r.inDecode {
+		r.prefillIdx++
+		if r.prefillIdx < len(r.req.PromptIDs) {
+			return true
+		}
+		r.inDecode = true
+		r.res.PrefillMS = float64(time.Since(r.tStart).Microseconds()) / 1000.0
+		r.res.TTFTMS = r.res.PrefillMS
+		r.tDecode = time.Now()
+	}
+	if r.stops[tok] {
+		r.res.FinishReason = "stop"
+		return false
+	}
+	r.res.Tokens = append(r.res.Tokens, tok)
+	if r.req.OnToken != nil && !r.req.OnToken(tok) {
+		r.res.FinishReason = "stop"
+		return false
+	}
+	if len(r.res.Tokens) == r.req.MaxTokens {
+		return false
+	}
+	r.nextTok = tok
+	return true
+}
+
+func (s *BatchScheduler) loop() {
+	defer s.wg.Done()
+	active := make([]*schedReq, 0, s.eng.MaxBatch)
+	items := make([]BatchItem, 0, s.eng.MaxBatch)
+
+	for {
+		var stop bool
+		active, stop = s.pruneAndAdmit(active)
+		if stop {
+			return
+		}
+		if len(active) == 0 {
+			continue
+		}
+
+		items = items[:len(active)]
+		for i, r := range active {
+			tok := r.nextTok
+			if !r.inDecode {
+				tok = r.req.PromptIDs[r.prefillIdx]
+			}
+			items[i] = BatchItem{Token: tok, Pos: r.pos, Slot: r.slot}
+		}
+
+		nextToks, err := s.eng.ForwardBatchStep(items, false)
+		if err != nil {
+			for _, r := range active {
+				s.freeSlots = append(s.freeSlots, r.slot)
+				s.finishReq(r, err)
+			}
+			active = active[:0]
+			continue
+		}
+
+		kept := active[:0]
+		for i, r := range active {
+			if s.advanceReq(r, nextToks[i]) {
+				kept = append(kept, r)
+				continue
+			}
+			s.freeSlots = append(s.freeSlots, r.slot)
+			s.finishReq(r, nil)
+		}
+		active = kept
+	}
+}

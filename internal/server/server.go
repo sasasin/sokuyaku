@@ -19,29 +19,31 @@ import (
 type Backend interface {
 	ModelIDs() []string
 	MaxContext() int
+	MaxConcurrency() int
 	Tokenizer() *tokenizer.Tokenizer
 	Generate(ctx context.Context, req engine.GenerateRequest) (*engine.GenerateResult, error)
 }
 
-type engineBackend struct {
-	eng *engine.Engine
-	ids []string
+type schedulerBackend struct {
+	sched *engine.BatchScheduler
+	ids   []string
 }
 
-// NewEngineBackend wraps a live Vulkan Engine as a server Backend.
-func NewEngineBackend(eng *engine.Engine, modelSize string) Backend {
+// NewSchedulerBackend wraps a continuous-batching BatchScheduler as a server Backend.
+func NewSchedulerBackend(sched *engine.BatchScheduler, modelSize string) Backend {
 	ids := []string{"plamo-3-translate"}
 	if s := strings.TrimSpace(modelSize); s != "" {
 		ids = append(ids, "plamo-3-translate-"+s)
 	}
-	return &engineBackend{eng: eng, ids: ids}
+	return &schedulerBackend{sched: sched, ids: ids}
 }
 
-func (b *engineBackend) ModelIDs() []string              { return b.ids }
-func (b *engineBackend) MaxContext() int                 { return b.eng.MaxCtx }
-func (b *engineBackend) Tokenizer() *tokenizer.Tokenizer { return b.eng.Tokenizer }
-func (b *engineBackend) Generate(ctx context.Context, req engine.GenerateRequest) (*engine.GenerateResult, error) {
-	return b.eng.Generate(ctx, req)
+func (b *schedulerBackend) ModelIDs() []string              { return b.ids }
+func (b *schedulerBackend) MaxContext() int                 { return b.sched.Engine().MaxCtx }
+func (b *schedulerBackend) MaxConcurrency() int             { return b.sched.Engine().MaxBatch }
+func (b *schedulerBackend) Tokenizer() *tokenizer.Tokenizer { return b.sched.Engine().Tokenizer }
+func (b *schedulerBackend) Generate(ctx context.Context, req engine.GenerateRequest) (*engine.GenerateResult, error) {
+	return b.sched.Generate(ctx, req)
 }
 
 // Server serves OpenAI-compatible raw /v1/completions and /v1/models for sakutto.
@@ -57,10 +59,11 @@ type Server struct {
 
 // New constructs a Server backed by b.
 func New(b Backend) *Server {
+	conc := max(1, b.MaxConcurrency())
 	s := &Server{
 		backend: b,
 		mux:     http.NewServeMux(),
-		gate:    make(chan struct{}, 1),
+		gate:    make(chan struct{}, conc),
 	}
 	s.mux.HandleFunc("GET /health", s.handleHealth)
 	s.mux.HandleFunc("GET /v1/models", s.handleModels)

@@ -27,6 +27,16 @@ func allProdKernelCases() []prodKernelCase {
 		{"swiglu", BuildSwiGLU, SwiGLUPC{}},
 		{"argmax_stage1", BuildArgmaxStage1, ArgmaxStage1PC{}},
 		{"argmax_stage2", BuildArgmaxStage2, ArgmaxStage2PC{}},
+		{"embed_q4k_batch", BuildEmbedLookupQ4KBatch, EmbedQ4KBatchPC{}},
+		{"rmsnorm_batch", BuildRMSNormBatch, RMSNormPC{}},
+		{"post_norm_add_batch", BuildPostNormAddBatch, PostNormAddPC{}},
+		{"matvec_q4k_batch", BuildMatVecQ4KBatch, MatVecQ4KBatchPC{}},
+		{"matvec_q6k_batch", BuildMatVecQ6KBatch, MatVecQ6KBatchPC{}},
+		{"qk_norm_rope_kv_batch", BuildQKNormRoPEKVBatch, QKNormRoPEKVBatchPC{}},
+		{"attention_gqa_batch", BuildAttentionGQABatch, AttentionGQABatchPC{}},
+		{"swiglu_batch", BuildSwiGLUBatch, SwiGLUPC{}},
+		{"argmax_stage1_batch", BuildArgmaxStage1Batch, ArgmaxStage1PC{}},
+		{"argmax_stage2_batch", BuildArgmaxStage2Batch, ArgmaxStage2PC{}},
 	}
 }
 
