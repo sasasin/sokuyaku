@@ -25,7 +25,7 @@ func (e *Engine) recordMatVec(cb *vk.CommandBuffer, w gpuTensor, xBDA, yBDA uint
 	}
 }
 
-func (e *Engine) recordLayer(cb *vk.CommandBuffer, lw *gpuLayer, pos uint32) error {
+func (e *Engine) recordLayer(cb *vk.CommandBuffer, lw *gpuLayer, nextNorm uint64, pos uint32) error {
 	cfg := e.Config
 	eps := float32(cfg.RMSNormEps)
 	d := uint32(cfg.EmbeddingLength)
@@ -33,10 +33,6 @@ func (e *Engine) recordLayer(cb *vk.CommandBuffer, lw *gpuLayer, pos uint32) err
 	nHead := uint32(cfg.HeadCount)
 	nKV := uint32(cfg.HeadCountKV)
 	sc := attnScaleF32(cfg.KeyLength)
-
-	normPC := spirv.RMSNormPC{AddrX: e.scratch.h, AddrW: lw.attnNorm, AddrOut: e.scratch.normed, N: d, Eps: eps}
-	e.ctx.CmdBindDispatch(cb, e.pipes.rmsnorm, unsafe.Pointer(&normPC), uint32(unsafe.Sizeof(normPC)), [3]uint32{1, 1, 1})
-	e.ctx.CmdBarrierCompute(cb)
 
 	if err := e.recordMatVec(cb, lw.wqkv, e.scratch.normed, e.scratch.qkv); err != nil {
 		return err
@@ -72,12 +68,12 @@ func (e *Engine) recordLayer(cb *vk.CommandBuffer, lw *gpuLayer, pos uint32) err
 	}
 	e.ctx.CmdBarrierCompute(cb)
 
-	postPC := spirv.PostNormAddPC{AddrRes: e.scratch.h, AddrX: e.scratch.projOut, AddrW: lw.attnPost, N: d, Eps: eps}
-	e.ctx.CmdBindDispatch(cb, e.pipes.postNormAdd, unsafe.Pointer(&postPC), uint32(unsafe.Sizeof(postPC)), [3]uint32{1, 1, 1})
-	e.ctx.CmdBarrierCompute(cb)
-
-	normPC = spirv.RMSNormPC{AddrX: e.scratch.h, AddrW: lw.ffnNorm, AddrOut: e.scratch.normed, N: d, Eps: eps}
-	e.ctx.CmdBindDispatch(cb, e.pipes.rmsnorm, unsafe.Pointer(&normPC), uint32(unsafe.Sizeof(normPC)), [3]uint32{1, 1, 1})
+	postPC := spirv.PostNormAddRMSNormPC{
+		AddrRes: e.scratch.h, AddrX: e.scratch.projOut,
+		AddrWPost: lw.attnPost, AddrWNorm: lw.ffnNorm, AddrOut: e.scratch.normed,
+		N: d, Eps: eps,
+	}
+	e.ctx.CmdBindDispatch(cb, e.pipes.postNormAddRMSNorm, unsafe.Pointer(&postPC), uint32(unsafe.Sizeof(postPC)), [3]uint32{1, 1, 1})
 	e.ctx.CmdBarrierCompute(cb)
 
 	if err := e.recordMatVec(cb, lw.ffnUp, e.scratch.normed, e.scratch.ffnGU); err != nil {
@@ -94,8 +90,12 @@ func (e *Engine) recordLayer(cb *vk.CommandBuffer, lw *gpuLayer, pos uint32) err
 	}
 	e.ctx.CmdBarrierCompute(cb)
 
-	postPC = spirv.PostNormAddPC{AddrRes: e.scratch.h, AddrX: e.scratch.projOut, AddrW: lw.ffnPost, N: d, Eps: eps}
-	e.ctx.CmdBindDispatch(cb, e.pipes.postNormAdd, unsafe.Pointer(&postPC), uint32(unsafe.Sizeof(postPC)), [3]uint32{1, 1, 1})
+	postPC = spirv.PostNormAddRMSNormPC{
+		AddrRes: e.scratch.h, AddrX: e.scratch.projOut,
+		AddrWPost: lw.ffnPost, AddrWNorm: nextNorm, AddrOut: e.scratch.normed,
+		N: d, Eps: eps,
+	}
+	e.ctx.CmdBindDispatch(cb, e.pipes.postNormAddRMSNorm, unsafe.Pointer(&postPC), uint32(unsafe.Sizeof(postPC)), [3]uint32{1, 1, 1})
 	e.ctx.CmdBarrierCompute(cb)
 	return nil
 }
@@ -106,7 +106,7 @@ func (e *Engine) ForwardStep(tok int32, pos int, wantLogits bool) (int32, error)
 	return e.ForwardStepEx(tok, pos, wantLogits, true)
 }
 
-// ForwardStepEx executes one token forward pass at pos, skipping output_norm/lm_head/argmax when needArgmax is false.
+// ForwardStepEx executes one token forward pass at pos, skipping lm_head/argmax when needArgmax is false.
 func (e *Engine) ForwardStepEx(tok int32, pos int, wantLogits bool, needArgmax bool) (int32, error) {
 	if pos < 0 || pos >= e.MaxCtx {
 		return 0, fmt.Errorf("position %d out of range [0, %d)", pos, e.MaxCtx)
@@ -131,17 +131,21 @@ func (e *Engine) ForwardStepEx(tok int32, pos int, wantLogits bool, needArgmax b
 	e.ctx.CmdBindDispatch(cb, e.pipes.embedQ4K, unsafe.Pointer(&embPC), uint32(unsafe.Sizeof(embPC)), [3]uint32{d / 256, 1, 1})
 	e.ctx.CmdBarrierCompute(cb)
 
+	normPC := spirv.RMSNormPC{AddrX: e.scratch.h, AddrW: e.layers[0].attnNorm, AddrOut: e.scratch.normed, N: d, Eps: eps}
+	e.ctx.CmdBindDispatch(cb, e.pipes.rmsnorm, unsafe.Pointer(&normPC), uint32(unsafe.Sizeof(normPC)), [3]uint32{1, 1, 1})
+	e.ctx.CmdBarrierCompute(cb)
+
 	for i := range e.layers {
-		if err := e.recordLayer(cb, &e.layers[i], uint32(pos)); err != nil {
+		nextNorm := e.outNorm
+		if i+1 < len(e.layers) {
+			nextNorm = e.layers[i+1].attnNorm
+		}
+		if err := e.recordLayer(cb, &e.layers[i], nextNorm, uint32(pos)); err != nil {
 			return 0, err
 		}
 	}
 
 	if needArgmax || wantLogits {
-		normPC := spirv.RMSNormPC{AddrX: e.scratch.h, AddrW: e.outNorm, AddrOut: e.scratch.normed, N: d, Eps: eps}
-		e.ctx.CmdBindDispatch(cb, e.pipes.rmsnorm, unsafe.Pointer(&normPC), uint32(unsafe.Sizeof(normPC)), [3]uint32{1, 1, 1})
-		e.ctx.CmdBarrierCompute(cb)
-
 		if err := e.recordMatVec(cb, e.output, e.scratch.normed, e.scratch.logits); err != nil {
 			return 0, err
 		}

@@ -32,7 +32,7 @@ func (e *Engine) recordMatVecBatch(cb *vk.CommandBuffer, w gpuTensor, xBDA, yBDA
 	}
 }
 
-func (e *Engine) recordLayerBatch(cb *vk.CommandBuffer, lw *gpuLayer, batch uint32) error {
+func (e *Engine) recordLayerBatch(cb *vk.CommandBuffer, lw *gpuLayer, nextNorm uint64, batch uint32) error {
 	cfg := e.Config
 	eps := float32(cfg.RMSNormEps)
 	d := uint32(cfg.EmbeddingLength)
@@ -41,10 +41,6 @@ func (e *Engine) recordLayerBatch(cb *vk.CommandBuffer, lw *gpuLayer, batch uint
 	nKV := uint32(cfg.HeadCountKV)
 	sc := attnScaleF32(cfg.KeyLength)
 	slotStride := uint32(lw.kvSlotBytes / 4)
-
-	normPC := spirv.RMSNormPC{AddrX: e.scratch.h, AddrW: lw.attnNorm, AddrOut: e.scratch.normed, N: d, Eps: eps}
-	e.ctx.CmdBindDispatch(cb, e.pipes.rmsnormBatch, unsafe.Pointer(&normPC), uint32(unsafe.Sizeof(normPC)), [3]uint32{1, batch, 1})
-	e.ctx.CmdBarrierCompute(cb)
 
 	if err := e.recordMatVecBatch(cb, lw.wqkv, e.scratch.normed, e.scratch.qkv, batch); err != nil {
 		return err
@@ -77,12 +73,12 @@ func (e *Engine) recordLayerBatch(cb *vk.CommandBuffer, lw *gpuLayer, batch uint
 	}
 	e.ctx.CmdBarrierCompute(cb)
 
-	postPC := spirv.PostNormAddPC{AddrRes: e.scratch.h, AddrX: e.scratch.projOut, AddrW: lw.attnPost, N: d, Eps: eps}
-	e.ctx.CmdBindDispatch(cb, e.pipes.postNormAddBatch, unsafe.Pointer(&postPC), uint32(unsafe.Sizeof(postPC)), [3]uint32{1, batch, 1})
-	e.ctx.CmdBarrierCompute(cb)
-
-	normPC = spirv.RMSNormPC{AddrX: e.scratch.h, AddrW: lw.ffnNorm, AddrOut: e.scratch.normed, N: d, Eps: eps}
-	e.ctx.CmdBindDispatch(cb, e.pipes.rmsnormBatch, unsafe.Pointer(&normPC), uint32(unsafe.Sizeof(normPC)), [3]uint32{1, batch, 1})
+	postPC := spirv.PostNormAddRMSNormPC{
+		AddrRes: e.scratch.h, AddrX: e.scratch.projOut,
+		AddrWPost: lw.attnPost, AddrWNorm: lw.ffnNorm, AddrOut: e.scratch.normed,
+		N: d, Eps: eps,
+	}
+	e.ctx.CmdBindDispatch(cb, e.pipes.postNormAddRMSNormBatch, unsafe.Pointer(&postPC), uint32(unsafe.Sizeof(postPC)), [3]uint32{1, batch, 1})
 	e.ctx.CmdBarrierCompute(cb)
 
 	if err := e.recordMatVecBatch(cb, lw.ffnUp, e.scratch.normed, e.scratch.ffnGU, batch); err != nil {
@@ -99,8 +95,12 @@ func (e *Engine) recordLayerBatch(cb *vk.CommandBuffer, lw *gpuLayer, batch uint
 	}
 	e.ctx.CmdBarrierCompute(cb)
 
-	postPC = spirv.PostNormAddPC{AddrRes: e.scratch.h, AddrX: e.scratch.projOut, AddrW: lw.ffnPost, N: d, Eps: eps}
-	e.ctx.CmdBindDispatch(cb, e.pipes.postNormAddBatch, unsafe.Pointer(&postPC), uint32(unsafe.Sizeof(postPC)), [3]uint32{1, batch, 1})
+	postPC = spirv.PostNormAddRMSNormPC{
+		AddrRes: e.scratch.h, AddrX: e.scratch.projOut,
+		AddrWPost: lw.ffnPost, AddrWNorm: nextNorm, AddrOut: e.scratch.normed,
+		N: d, Eps: eps,
+	}
+	e.ctx.CmdBindDispatch(cb, e.pipes.postNormAddRMSNormBatch, unsafe.Pointer(&postPC), uint32(unsafe.Sizeof(postPC)), [3]uint32{1, batch, 1})
 	e.ctx.CmdBarrierCompute(cb)
 	return nil
 }
@@ -124,14 +124,7 @@ func (e *Engine) validateBatchItems(items []BatchItem) error {
 }
 
 func (e *Engine) recordBatchHead(cb *vk.CommandBuffer, batch uint32, wantLogits bool) error {
-	d := uint32(e.Config.EmbeddingLength)
-	eps := float32(e.Config.RMSNormEps)
 	vocab := uint32(e.Config.VocabSize)
-
-	normPC := spirv.RMSNormPC{AddrX: e.scratch.h, AddrW: e.outNorm, AddrOut: e.scratch.normed, N: d, Eps: eps}
-	e.ctx.CmdBindDispatch(cb, e.pipes.rmsnormBatch, unsafe.Pointer(&normPC), uint32(unsafe.Sizeof(normPC)), [3]uint32{1, batch, 1})
-	e.ctx.CmdBarrierCompute(cb)
-
 	if err := e.recordMatVecBatch(cb, e.output, e.scratch.normed, e.scratch.logits, batch); err != nil {
 		return err
 	}
@@ -154,8 +147,42 @@ func (e *Engine) recordBatchHead(cb *vk.CommandBuffer, batch uint32, wantLogits 
 	return nil
 }
 
+func (e *Engine) fillBatchMeta(items []BatchItem) uint32 {
+	for i, it := range items {
+		base := i * 4
+		e.scratch.metaPtr[base+0] = uint32(it.Token)
+		e.scratch.metaPtr[base+1] = uint32(it.Pos)
+		e.scratch.metaPtr[base+2] = uint32(it.Slot)
+		e.scratch.metaPtr[base+3] = 0
+	}
+	return uint32(len(items))
+}
+
+func (e *Engine) recordBatchLayers(cb *vk.CommandBuffer, batch uint32) error {
+	d := uint32(e.Config.EmbeddingLength)
+	eps := float32(e.Config.RMSNormEps)
+	embPC := spirv.EmbedQ4KBatchPC{AddrW: e.tokEmbd.bda, AddrOut: e.scratch.h, AddrMeta: e.scratch.meta, Cols: d}
+	e.ctx.CmdBindDispatch(cb, e.pipes.embedQ4KBatch, unsafe.Pointer(&embPC), uint32(unsafe.Sizeof(embPC)), [3]uint32{d / 256, batch, 1})
+	e.ctx.CmdBarrierCompute(cb)
+
+	normPC := spirv.RMSNormPC{AddrX: e.scratch.h, AddrW: e.layers[0].attnNorm, AddrOut: e.scratch.normed, N: d, Eps: eps}
+	e.ctx.CmdBindDispatch(cb, e.pipes.rmsnormBatch, unsafe.Pointer(&normPC), uint32(unsafe.Sizeof(normPC)), [3]uint32{1, batch, 1})
+	e.ctx.CmdBarrierCompute(cb)
+
+	for i := range e.layers {
+		nextNorm := e.outNorm
+		if i+1 < len(e.layers) {
+			nextNorm = e.layers[i+1].attnNorm
+		}
+		if err := e.recordLayerBatch(cb, &e.layers[i], nextNorm, batch); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // ForwardBatchStepEx executes one lockstep forward pass across B active sequences,
-// skipping output_norm/lm_head/argmax when needArgmax and wantLogits are both false.
+// skipping lm_head/argmax when needArgmax and wantLogits are both false.
 func (e *Engine) ForwardBatchStepEx(items []BatchItem, wantLogits bool, needArgmax bool) ([]int32, error) {
 	if err := e.validateBatchItems(items); err != nil {
 		return nil, err
@@ -168,15 +195,7 @@ func (e *Engine) ForwardBatchStepEx(items []BatchItem, wantLogits bool, needArgm
 		return []int32{tok}, nil
 	}
 
-	batch := uint32(len(items))
-	for i, it := range items {
-		base := i * 4
-		e.scratch.metaPtr[base+0] = uint32(it.Token)
-		e.scratch.metaPtr[base+1] = uint32(it.Pos)
-		e.scratch.metaPtr[base+2] = uint32(it.Slot)
-		e.scratch.metaPtr[base+3] = 0
-	}
-
+	batch := e.fillBatchMeta(items)
 	cb := e.cb
 	if err := e.ctx.BeginCmd(cb, vk.CmdUsageOneTime); err != nil {
 		return nil, err
@@ -189,35 +208,16 @@ func (e *Engine) ForwardBatchStepEx(items []BatchItem, wantLogits bool, needArgm
 	e.ctx.CmdCopyBuffer(cb, e.scratch.hostMeta, 0, e.scratch.buf, metaOff, uint64(batch)*16)
 	e.ctx.CmdBarrierAll(cb)
 
-	d := uint32(e.Config.EmbeddingLength)
-	embPC := spirv.EmbedQ4KBatchPC{AddrW: e.tokEmbd.bda, AddrOut: e.scratch.h, AddrMeta: e.scratch.meta, Cols: d}
-	e.ctx.CmdBindDispatch(cb, e.pipes.embedQ4KBatch, unsafe.Pointer(&embPC), uint32(unsafe.Sizeof(embPC)), [3]uint32{d / 256, batch, 1})
-	e.ctx.CmdBarrierCompute(cb)
-
-	for i := range e.layers {
-		if err := e.recordLayerBatch(cb, &e.layers[i], batch); err != nil {
-			return nil, err
-		}
+	if err := e.recordBatchLayers(cb, batch); err != nil {
+		return nil, err
 	}
-
 	if needArgmax || wantLogits {
 		if err := e.recordBatchHead(cb, batch, wantLogits); err != nil {
 			return nil, err
 		}
 	}
-	if e.gpuProf != nil {
-		e.gpuProf.EndCB(cb)
-	}
-	if err := e.ctx.EndCmd(cb); err != nil {
+	if err := e.finishBatchCB(cb); err != nil {
 		return nil, err
-	}
-	if err := e.ctx.SubmitAndWait(0, cb); err != nil {
-		return nil, err
-	}
-	if e.gpuProf != nil {
-		if err := e.gpuProf.Flush(); err != nil {
-			return nil, err
-		}
 	}
 
 	out := make([]int32, len(items))
@@ -227,4 +227,20 @@ func (e *Engine) ForwardBatchStepEx(items []BatchItem, wantLogits bool, needArgm
 		}
 	}
 	return out, nil
+}
+
+func (e *Engine) finishBatchCB(cb *vk.CommandBuffer) error {
+	if e.gpuProf != nil {
+		e.gpuProf.EndCB(cb)
+	}
+	if err := e.ctx.EndCmd(cb); err != nil {
+		return err
+	}
+	if err := e.ctx.SubmitAndWait(0, cb); err != nil {
+		return err
+	}
+	if e.gpuProf != nil {
+		return e.gpuProf.Flush()
+	}
+	return nil
 }

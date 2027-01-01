@@ -145,7 +145,8 @@ func (s *BatchScheduler) pruneAndAdmit(active []*schedReq) ([]*schedReq, bool) {
 		s.mu.Unlock()
 		return nil, true
 	}
-	for len(active) < s.eng.MaxBatch && len(s.pending) > 0 {
+	var admitted []*schedReq
+	for len(active)+len(admitted) < s.eng.MaxBatch && len(s.pending) > 0 {
 		r := s.pending[0]
 		s.pending[0] = nil
 		s.pending = s.pending[1:]
@@ -158,9 +159,22 @@ func (s *BatchScheduler) pruneAndAdmit(active []*schedReq) ([]*schedReq, bool) {
 		r.slot = s.freeSlots[n-1]
 		s.freeSlots = s.freeSlots[:n-1]
 		r.tStart = time.Now()
-		active = append(active, r)
+		admitted = append(admitted, r)
 	}
 	s.mu.Unlock()
+	for _, r := range admitted {
+		if s.eng.HasCoopMat() && len(r.req.PromptIDs) >= 2 {
+			prefix := r.req.PromptIDs[:len(r.req.PromptIDs)-1]
+			if _, err := s.eng.ForwardPrefill(prefix, 0, r.slot, false, false); err != nil {
+				s.freeSlots = append(s.freeSlots, r.slot)
+				s.finishReq(r, err)
+				continue
+			}
+			r.prefillIdx = len(prefix)
+			r.pos = len(prefix)
+		}
+		active = append(active, r)
+	}
 	return active, false
 }
 

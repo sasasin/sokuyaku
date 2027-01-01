@@ -1,0 +1,213 @@
+package engine
+
+import (
+	"fmt"
+	"unsafe"
+
+	"github.com/sasasin/sokuyaku/internal/gguf"
+	"github.com/sasasin/sokuyaku/internal/spirv"
+	"github.com/sasasin/sokuyaku/internal/vk"
+)
+
+func (e *Engine) recordCoopMatMul(cb *vk.CommandBuffer, w gpuTensor, xBDA, yBDA uint64, batchT uint32) error {
+	gx := (w.rows + 31) / 32
+	gy := (batchT + 15) / 16
+	pc := spirv.CoopMatMulPC{AddrW: w.bda, AddrX: xBDA, AddrY: yBDA, Rows: w.rows, Cols: w.cols, BatchT: batchT}
+	switch w.typ {
+	case gguf.TypeQ4_K:
+		e.ctx.CmdBindDispatch(cb, e.pipes.coopMatMulQ4K, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), [3]uint32{gx, gy, 1})
+		return nil
+	case gguf.TypeQ6_K:
+		e.ctx.CmdBindDispatch(cb, e.pipes.coopMatMulQ6K, unsafe.Pointer(&pc), uint32(unsafe.Sizeof(pc)), [3]uint32{gx, gy, 1})
+		return nil
+	default:
+		return fmt.Errorf("unsupported CoopMat tensor type %s", w.typ)
+	}
+}
+
+func (e *Engine) recordLayerPrefill(cb *vk.CommandBuffer, lw *gpuLayer, nextNorm uint64, batchT uint32) error {
+	cfg := e.Config
+	eps := float32(cfg.RMSNormEps)
+	d := uint32(cfg.EmbeddingLength)
+	dFF := uint32(cfg.FFNLength)
+	nHead := uint32(cfg.HeadCount)
+	nKV := uint32(cfg.HeadCountKV)
+	sc := attnScaleF32(cfg.KeyLength)
+	slotStride := uint32(lw.kvSlotBytes / 4)
+
+	if err := e.recordCoopMatMul(cb, lw.wqkv, e.scratch.normed, e.scratch.qkv, batchT); err != nil {
+		return err
+	}
+	e.ctx.CmdBarrierCompute(cb)
+
+	cosAddr, sinAddr := e.rope.swaCos, e.rope.swaSin
+	if lw.isFull {
+		cosAddr, sinAddr = e.rope.fullCos, e.rope.fullSin
+	}
+	qkPC := spirv.QKNormRoPEKVBatchPC{
+		AddrQKV: e.scratch.qkv, AddrQNorm: lw.qNorm, AddrKNorm: lw.kNorm,
+		AddrCos: cosAddr, AddrSin: sinAddr, AddrKCache: lw.kCache, AddrVCache: lw.vCache,
+		AddrMeta: e.scratch.meta, NHead: nHead, NHeadKV: nKV, KVCap: lw.kvCap,
+		SlotStride: slotStride, Eps: eps,
+	}
+	e.ctx.CmdBindDispatch(cb, e.pipes.qkNormRoPEKVBatch, unsafe.Pointer(&qkPC), uint32(unsafe.Sizeof(qkPC)), [3]uint32{nHead + nKV, batchT, 1})
+	e.ctx.CmdBarrierCompute(cb)
+
+	attnPC := spirv.AttentionGQABatchPC{
+		AddrQKV: e.scratch.qkv, AddrKCache: lw.kCache, AddrVCache: lw.vCache, AddrOut: e.scratch.attnOut,
+		AddrMeta: e.scratch.meta, NHead: nHead, NHeadKV: nKV, KVCap: lw.kvCap,
+		KVWindow: lw.kvWindow, SlotStride: slotStride, AttnScale: sc,
+	}
+	e.ctx.CmdBindDispatch(cb, e.pipes.attentionGQABatch, unsafe.Pointer(&attnPC), uint32(unsafe.Sizeof(attnPC)), [3]uint32{nHead, batchT, 1})
+	e.ctx.CmdBarrierCompute(cb)
+
+	if err := e.recordCoopMatMul(cb, lw.wo, e.scratch.attnOut, e.scratch.projOut, batchT); err != nil {
+		return err
+	}
+	e.ctx.CmdBarrierCompute(cb)
+
+	postPC := spirv.PostNormAddRMSNormPC{
+		AddrRes: e.scratch.h, AddrX: e.scratch.projOut,
+		AddrWPost: lw.attnPost, AddrWNorm: lw.ffnNorm, AddrOut: e.scratch.normed,
+		N: d, Eps: eps,
+	}
+	e.ctx.CmdBindDispatch(cb, e.pipes.postNormAddRMSNormBatch, unsafe.Pointer(&postPC), uint32(unsafe.Sizeof(postPC)), [3]uint32{1, batchT, 1})
+	e.ctx.CmdBarrierCompute(cb)
+
+	if err := e.recordCoopMatMul(cb, lw.ffnUp, e.scratch.normed, e.scratch.ffnGU, batchT); err != nil {
+		return err
+	}
+	e.ctx.CmdBarrierCompute(cb)
+
+	swiPC := spirv.SwiGLUPC{AddrGU: e.scratch.ffnGU, AddrOut: e.scratch.ffnAct, N: dFF}
+	e.ctx.CmdBindDispatch(cb, e.pipes.swigluBatch, unsafe.Pointer(&swiPC), uint32(unsafe.Sizeof(swiPC)), [3]uint32{(dFF + 255) / 256, batchT, 1})
+	e.ctx.CmdBarrierCompute(cb)
+
+	if err := e.recordCoopMatMul(cb, lw.ffnDown, e.scratch.ffnAct, e.scratch.projOut, batchT); err != nil {
+		return err
+	}
+	e.ctx.CmdBarrierCompute(cb)
+
+	postPC = spirv.PostNormAddRMSNormPC{
+		AddrRes: e.scratch.h, AddrX: e.scratch.projOut,
+		AddrWPost: lw.ffnPost, AddrWNorm: nextNorm, AddrOut: e.scratch.normed,
+		N: d, Eps: eps,
+	}
+	e.ctx.CmdBindDispatch(cb, e.pipes.postNormAddRMSNormBatch, unsafe.Pointer(&postPC), uint32(unsafe.Sizeof(postPC)), [3]uint32{1, batchT, 1})
+	e.ctx.CmdBarrierCompute(cb)
+	return nil
+}
+
+func (e *Engine) prefillChunk(tokens []int32, startPos, slot int, wantLogits, needArgmax bool) (int32, error) {
+	batchT := uint32(len(tokens))
+	for i, tok := range tokens {
+		base := i * 4
+		e.scratch.metaPtr[base+0] = uint32(tok)
+		e.scratch.metaPtr[base+1] = uint32(startPos + i)
+		e.scratch.metaPtr[base+2] = uint32(slot)
+		e.scratch.metaPtr[base+3] = 0
+	}
+
+	cb := e.cb
+	if err := e.ctx.BeginCmd(cb, vk.CmdUsageOneTime); err != nil {
+		return 0, err
+	}
+	if e.gpuProf != nil {
+		e.gpuProf.BeginCB(cb, "prefill_chunk")
+	}
+
+	metaOff := e.scratch.meta - e.scratch.buf.BDA
+	e.ctx.CmdCopyBuffer(cb, e.scratch.hostMeta, 0, e.scratch.buf, metaOff, uint64(batchT)*16)
+	e.ctx.CmdBarrierAll(cb)
+
+	d := uint32(e.Config.EmbeddingLength)
+	eps := float32(e.Config.RMSNormEps)
+	vocab := uint32(e.Config.VocabSize)
+
+	embPC := spirv.EmbedQ4KBatchPC{AddrW: e.tokEmbd.bda, AddrOut: e.scratch.h, AddrMeta: e.scratch.meta, Cols: d}
+	e.ctx.CmdBindDispatch(cb, e.pipes.embedQ4KBatch, unsafe.Pointer(&embPC), uint32(unsafe.Sizeof(embPC)), [3]uint32{d / 256, batchT, 1})
+	e.ctx.CmdBarrierCompute(cb)
+
+	normPC := spirv.RMSNormPC{AddrX: e.scratch.h, AddrW: e.layers[0].attnNorm, AddrOut: e.scratch.normed, N: d, Eps: eps}
+	e.ctx.CmdBindDispatch(cb, e.pipes.rmsnormBatch, unsafe.Pointer(&normPC), uint32(unsafe.Sizeof(normPC)), [3]uint32{1, batchT, 1})
+	e.ctx.CmdBarrierCompute(cb)
+
+	for i := range e.layers {
+		nextNorm := e.outNorm
+		if i+1 < len(e.layers) {
+			nextNorm = e.layers[i+1].attnNorm
+		}
+		if err := e.recordLayerPrefill(cb, &e.layers[i], nextNorm, batchT); err != nil {
+			return 0, err
+		}
+	}
+
+	if needArgmax || wantLogits {
+		lastNormed := e.scratch.normed + uint64(batchT-1)*uint64(d)*4
+		if err := e.recordMatVec(cb, e.output, lastNormed, e.scratch.logits); err != nil {
+			return 0, err
+		}
+		e.ctx.CmdBarrierCompute(cb)
+
+		a1PC := spirv.ArgmaxStage1PC{AddrLogits: e.scratch.logits, AddrVals: e.scratch.stage1Val, AddrIdxs: e.scratch.stage1Idx, N: vocab}
+		e.ctx.CmdBindDispatch(cb, e.pipes.argmaxStage1, unsafe.Pointer(&a1PC), uint32(unsafe.Sizeof(a1PC)), [3]uint32{256, 1, 1})
+		e.ctx.CmdBarrierCompute(cb)
+
+		a2PC := spirv.ArgmaxStage2PC{AddrVals: e.scratch.stage1Val, AddrIdxs: e.scratch.stage1Idx, AddrOut: e.scratch.argmaxOut, Count: 256}
+		e.ctx.CmdBindDispatch(cb, e.pipes.argmaxStage2, unsafe.Pointer(&a2PC), uint32(unsafe.Sizeof(a2PC)), [3]uint32{1, 1, 1})
+		e.ctx.CmdBarrierAll(cb)
+
+		outOff := e.scratch.argmaxOut - e.scratch.buf.BDA
+		e.ctx.CmdCopyBuffer(cb, e.scratch.buf, outOff, e.scratch.hostOut, 0, 4)
+		if wantLogits {
+			logOff := e.scratch.logits - e.scratch.buf.BDA
+			e.ctx.CmdCopyBuffer(cb, e.scratch.buf, logOff, e.scratch.hostLogit, 0, uint64(vocab)*4)
+		}
+	}
+	if e.gpuProf != nil {
+		e.gpuProf.EndCB(cb)
+	}
+	if err := e.ctx.EndCmd(cb); err != nil {
+		return 0, err
+	}
+	if err := e.ctx.SubmitAndWait(0, cb); err != nil {
+		return 0, err
+	}
+	if e.gpuProf != nil {
+		if err := e.gpuProf.Flush(); err != nil {
+			return 0, err
+		}
+	}
+	if !needArgmax && !wantLogits {
+		return 0, nil
+	}
+	return int32(*e.scratch.hostTok), nil
+}
+
+// ForwardPrefill processes tokens into slot's KV cache starting at startPos using FP16 CoopMat GEMM
+// in chunks of up to prefillMaxT, computing lm_head/argmax only for the final token when requested.
+func (e *Engine) ForwardPrefill(tokens []int32, startPos, slot int, wantLogits, needArgmax bool) (int32, error) {
+	if !e.HasCoopMat() {
+		return 0, fmt.Errorf("cooperative matrix prefill unavailable")
+	}
+	if len(tokens) == 0 {
+		return 0, fmt.Errorf("prefill tokens must not be empty")
+	}
+	if startPos < 0 || startPos+len(tokens) > e.MaxCtx {
+		return 0, fmt.Errorf("prefill range [%d, %d) exceeds max context %d", startPos, startPos+len(tokens), e.MaxCtx)
+	}
+	if slot < 0 || slot >= e.MaxBatch {
+		return 0, fmt.Errorf("prefill slot %d out of range [0, %d)", slot, e.MaxBatch)
+	}
+	var lastTok int32
+	var err error
+	for off := 0; off < len(tokens); off += prefillMaxT {
+		end := min(off+prefillMaxT, len(tokens))
+		isLast := end == len(tokens)
+		lastTok, err = e.prefillChunk(tokens[off:end], startPos+off, slot, wantLogits && isLast, needArgmax && isLast)
+		if err != nil {
+			return 0, err
+		}
+	}
+	return lastTok, nil
+}
