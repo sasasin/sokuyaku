@@ -48,6 +48,9 @@ uvx hf download pfnet/plamo-3-translate-8b-GGUF plamo-3-translate-8b-Q4_K_M.gguf
 ## 使い方
 
 ```bash
+# HTTP サーバ常駐起動（sakutto Local server backend 互換）
+sokuyaku serve --model 0.8b --listen 127.0.0.1:8080
+
 # 環境診断（Vulkan デバイス・Compute POST・モデル自動探索の確認）
 sokuyaku doctor
 
@@ -69,6 +72,9 @@ sokuyaku --help
 - `--model-dir`: GGUF モデル探索ディレクトリ
 - `--model-path`: GGUF モデルファイルを直接指定
 - `--gpu`: 使用する Vulkan GPU（デバイス番号または名称の部分一致）
+- `--listen`: `serve` の待受アドレス（既定: `127.0.0.1:8080`）
+- `--ctx`: 最大コンテキスト長（既定: `16384`）
+- `--pprof-addr`: `serve` 時に `net/http/pprof` を待ち受けるアドレス（任意）
 - `--record-env`: `doctor` 実行時に環境指紋を `verifylogs/last_verified_env.json` に記録
 - `--version`: バージョン表示
 - `-h`, `--help`: ヘルプ表示
