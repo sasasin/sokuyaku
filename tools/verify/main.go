@@ -47,6 +47,7 @@ func cmdGate(args []string) int {
 			stepSpec{name: "quant", args: []string{"go", "test", "-v", "-count=1", "./internal/quant/..."}},
 			stepSpec{name: "oracle", args: []string{"go", "test", "-v", "-count=1", "./internal/oracle/..."}},
 			stepSpec{name: "engine", args: []string{"go", "test", "-v", "-count=1", "./internal/engine/..."}},
+			stepSpec{name: "docconv", args: []string{"go", "test", "-v", "-count=1", "./internal/docconv/..."}},
 			stepSpec{name: "server", args: []string{"go", "test", "-v", "-count=1", "./internal/server/..."}},
 			stepSpec{name: "cli", args: []string{"go", "test", "-v", "-count=1", "./cmd/sokuyaku/..."}},
 		)
