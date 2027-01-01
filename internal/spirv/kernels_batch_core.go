@@ -93,18 +93,17 @@ func BuildEmbedLookupQ4KBatch() []uint32 {
 	return kb.EndMain()
 }
 
-// BuildRMSNormBatch computes RMSNorm across gy = Batch rows of length N using vec4 loads and LDS caching.
+// BuildRMSNormBatch computes RMSNorm across gy = Batch rows of length N using 128-bit vec4 register caching.
 // Dispatch: gx = 1, gy = Batch, gz = 1, local_size_x = 256.
 func BuildRMSNormBatch() []uint32 {
 	types := []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeF32}
 	offsets := []uint32{0, 8, 16, 24, 28}
 	kb := NewKernelBuilder(256, types, offsets, true)
 	smem, ptrElem := kb.DeclareWorkgroupF32(8)
-	smemX, ptrX := kb.DeclareWorkgroupF32(normCacheMaxF32)
 	kb.BeginMain(256)
 
 	n := kb.LoadPC(3, kb.TU32)
-	emitRMSNormVec4(kb, normSMEM{smem, ptrElem, smemX, ptrX}, rmsNormVec4Args{
+	emitRMSNormVec4(kb, normSMEM{smem, ptrElem, 8}, rmsNormVec4Args{
 		xV4:    kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(0, kb.TU64)),
 		wV4:    kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(1, kb.TU64)),
 		outV4:  kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(2, kb.TU64)),
@@ -116,18 +115,17 @@ func BuildRMSNormBatch() []uint32 {
 	return kb.EndMain()
 }
 
-// BuildPostNormAddRMSNormBatch fuses res[b] += rmsnorm(x[b])*wPost with out[b] = rmsnorm(res[b])*wNorm using vec4 loads and LDS caching.
+// BuildPostNormAddRMSNormBatch fuses res[b] += rmsnorm(x[b])*wPost with out[b] = rmsnorm(res[b])*wNorm using vec4 register caching.
 // Dispatch: gx = 1, gy = Batch, gz = 1, local_size_x = 256.
 func BuildPostNormAddRMSNormBatch() []uint32 {
 	types := []uint32{PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU32, PCTypeF32}
 	offsets := []uint32{0, 8, 16, 24, 32, 40, 44}
 	kb := NewKernelBuilder(256, types, offsets, true)
 	smem, ptrElem := kb.DeclareWorkgroupF32(8)
-	smemX, ptrX := kb.DeclareWorkgroupF32(normCacheMaxF32)
 	kb.BeginMain(256)
 
 	n := kb.LoadPC(5, kb.TU32)
-	emitPostNormAddRMSNorm(kb, normSMEM{smem, ptrElem, smemX, ptrX}, fusedNormArgs{
+	emitPostNormAddRMSNorm(kb, normSMEM{smem, ptrElem, 8}, fusedNormArgs{
 		resF32: kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(0, kb.TU64)),
 		xF32:   kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(1, kb.TU64)),
 		wPost:  kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(2, kb.TU64)),
@@ -152,13 +150,15 @@ func BuildQKNormRoPEKVBatch() []uint32 {
 	kb := NewKernelBuilder(32, types, offsets, true)
 	kb.BeginMain(32)
 
-	qkv := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(0, kb.TU64))
-	qNorm := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(1, kb.TU64))
-	kNorm := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(2, kb.TU64))
-	cosBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(3, kb.TU64))
-	sinBuf := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(4, kb.TU64))
+	qkvAddr := kb.LoadPC(0, kb.TU64)
+	qkvV2 := kb.U64ToBuf(kb.PtrBufVec2F32, qkvAddr)
+	qkvV4 := kb.U64ToBuf(kb.PtrBufVec4F32, qkvAddr)
+	qNormV2 := kb.U64ToBuf(kb.PtrBufVec2F32, kb.LoadPC(1, kb.TU64))
+	kNormV2 := kb.U64ToBuf(kb.PtrBufVec2F32, kb.LoadPC(2, kb.TU64))
+	cosV2 := kb.U64ToBuf(kb.PtrBufVec2F32, kb.LoadPC(3, kb.TU64))
+	sinV2 := kb.U64ToBuf(kb.PtrBufVec2F32, kb.LoadPC(4, kb.TU64))
 	kCacheU32 := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(5, kb.TU64))
-	vCacheU32 := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(6, kb.TU64))
+	vCacheU64 := kb.U64ToBuf(kb.PtrBufU64, kb.LoadPC(6, kb.TU64))
 	meta := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(7, kb.TU64))
 	nHead := kb.LoadPC(8, kb.TU32)
 	nHeadKV := kb.LoadPC(9, kb.TU32)
@@ -167,7 +167,6 @@ func BuildQKNormRoPEKVBatch() []uint32 {
 	eps := kb.LoadPC(12, kb.TF32)
 
 	c64 := kb.M.ConstantU32(kb.TU32, 64)
-	c128 := kb.M.ConstantU32(kb.TU32, 128)
 	wg := kb.WGIdX()
 	bi := kb.WGIdY()
 	lane := kb.SubLane()
@@ -176,29 +175,28 @@ func BuildQKNormRoPEKVBatch() []uint32 {
 	pos := kb.LoadU32(meta, kb.IAdd(metaBase, kb.C1))
 	slotIdx := kb.LoadU32(meta, kb.IAdd(metaBase, kb.C2))
 	kvSlot := kb.UMod(pos, kvCap)
-	qDim := kb.IMul(nHead, c128)
-	kvDim := kb.IMul(nHeadKV, c128)
-	kvU32Dim := kb.IMul(nHeadKV, c64)
-	qkvRowBase := kb.IMul(bi, kb.IAdd(qDim, kb.Shl(kvDim, kb.C1)))
+	qV2Dim := kb.IMul(nHead, c64)
+	kvV2Dim := kb.IMul(nHeadKV, c64)
+	qkvRowV2 := kb.IMul(bi, kb.IAdd(qV2Dim, kb.Shl(kvV2Dim, kb.C1)))
 
 	kb.If(kb.ULt(wg, nHead), func() {
-		base := kb.IAdd(qkvRowBase, kb.IMul(wg, c128))
+		baseV2 := kb.IAdd(qkvRowV2, kb.IMul(wg, c64))
 		emitHeadNormRoPEStore(kb, qkNormArgs{
-			srcBuf: qkv, wBuf: qNorm, cosBuf: cosBuf, sinBuf: sinBuf, dstBuf: qkv,
-			srcBase: base, dstBase: base, pos: pos, eps: eps, lane: lane,
+			srcBuf: qkvV2, wBuf: qNormV2, cosBuf: cosV2, sinBuf: sinV2, dstBuf: qkvV2,
+			srcBase: baseV2, dstBase: baseV2, pos: pos, eps: eps, lane: lane,
 		})
 	})
 	kb.If(kb.UGe(wg, nHead), func() {
 		hk := kb.ISub(wg, nHead)
-		kSrc := kb.IAdd(qkvRowBase, kb.IAdd(qDim, kb.IMul(hk, c128)))
-		vSrc := kb.IAdd(kSrc, kvDim)
+		kSrcV2 := kb.IAdd(qkvRowV2, kb.IAdd(qV2Dim, kb.IMul(hk, c64)))
+		vSrcV4 := kb.Shr(kb.IAdd(kSrcV2, kvV2Dim), kb.C1)
 		slotBase := kb.IMul(slotIdx, slotStride)
-		dstU32 := kb.IAdd(slotBase, kb.IAdd(kb.IMul(kvSlot, kvU32Dim), kb.IMul(hk, c64)))
+		dstU32 := kb.IAdd(slotBase, kb.IAdd(kb.IMul(kvSlot, kvV2Dim), kb.IMul(hk, c64)))
 		emitHeadNormRoPEStore(kb, qkNormArgs{
-			srcBuf: qkv, wBuf: kNorm, cosBuf: cosBuf, sinBuf: sinBuf, dstBuf: kCacheU32,
-			srcBase: kSrc, dstBase: dstU32, pos: pos, eps: eps, lane: lane, dstF16: true,
+			srcBuf: qkvV2, wBuf: kNormV2, cosBuf: cosV2, sinBuf: sinV2, dstBuf: kCacheU32,
+			srcBase: kSrcV2, dstBase: dstU32, pos: pos, eps: eps, lane: lane, dstF16: true,
 		})
-		emitStoreVCacheF16(kb, qkv, vCacheU32, vSrc, dstU32, lane)
+		emitStoreVCacheF16(kb, qkvV4, vCacheU64, vSrcV4, kb.Shr(dstU32, kb.C1), lane)
 	})
 	return kb.EndMain()
 }

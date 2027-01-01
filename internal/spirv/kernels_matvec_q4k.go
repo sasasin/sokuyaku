@@ -50,21 +50,15 @@ type q4kSoARowParams struct {
 	qsV4               uint32
 }
 
-type q4kSoALoadReq struct {
-	rowBlkBase, bSafe, lane8, g, bOk uint32
-}
-
-func loadQ4KSoARow(kb *KernelBuilder, bufs q4kSoABufs, req q4kSoALoadReq) q4kSoARowParams {
-	blk := kb.IAdd(req.rowBlkBase, req.bSafe)
-	qs := kb.LoadVec4U32NT(bufs.qsV4, kb.IAdd(kb.Shl(blk, kb.C3), req.lane8))
+func loadQ4KSoARowUnchecked(kb *KernelBuilder, bufs q4kSoABufs, rowBlkBase, b, lane8, g uint32) q4kSoARowParams {
+	blk := kb.IAdd(rowBlkBase, b)
+	qs := kb.LoadVec4U32NT(bufs.qsV4, kb.IAdd(kb.Shl(blk, kb.C3), lane8))
 	hdr := kb.LoadVec4U32NT(bufs.hdrV4, blk)
-	dRaw, dmRaw := unpackHalf2F32(kb, kb.Extract(kb.TU32, hdr, 0))
-	d := kb.Select(kb.TF32, req.bOk, dRaw, kb.CF0)
-	dm := kb.Select(kb.TF32, req.bOk, dmRaw, kb.CF0)
+	d, dm := unpackHalf2F32(kb, kb.Extract(kb.TU32, hdr, 0))
 	s0 := kb.Extract(kb.TU32, hdr, 1)
 	s1 := kb.Extract(kb.TU32, hdr, 2)
 	s2 := kb.Extract(kb.TU32, hdr, 3)
-	sc0, m0, sc1, m1 := decodeQ4KScaleMinWords(kb, s0, s1, s2, req.g)
+	sc0, m0, sc1, m1 := decodeQ4KScaleMinWords(kb, s0, s1, s2, g)
 	return q4kSoARowParams{
 		d0: kb.FMul(d, sc0), min0: kb.FMul(dm, m0),
 		d1: kb.FMul(d, sc1), min1: kb.FMul(dm, m1),
@@ -93,9 +87,59 @@ type q4kSoA2RowReq struct {
 	xV4, r0Blk, r1Blk, nBlocks, lane uint32
 }
 
+type q4kSoA2RowLane struct {
+	bLane, lane8, g, xOff uint32
+	acc0, acc1            uint32
+	nFull, rem            uint32
+}
+
+func emitQ4KSoA2RowTail(kb *KernelBuilder, bufs q4kSoABufs, dctx q4kSoADotCtx, req q4kSoA2RowReq, l q4kSoA2RowLane) {
+	c6 := kb.M.ConstantU32(kb.TU32, 6)
+	kb.If(kb.IEq(l.rem, kb.C2), func() {
+		isR1 := kb.UGe(l.bLane, kb.C2)
+		bTail := kb.IAdd(l.nFull, kb.BitAnd(l.bLane, kb.C1))
+		rBlk := kb.Select(kb.TU32, isR1, req.r1Blk, req.r0Blk)
+		p := loadQ4KSoARowUnchecked(kb, bufs, rBlk, bTail, l.lane8, l.g)
+		xBase := kb.IAdd(kb.Shl(bTail, c6), l.xOff)
+		tSum := kb.CF0
+		for w := range uint32(4) {
+			cw := kb.M.ConstantU32(kb.TU32, w)
+			xv := [2]uint32{
+				kb.LoadVec4F32(req.xV4, kb.IAdd(xBase, cw)),
+				kb.LoadVec4F32(req.xV4, kb.IAdd(kb.IAdd(xBase, kb.C8), cw)),
+			}
+			tSum = dotQ4KSoAWord(kb, dctx, p, w, xv, tSum)
+		}
+		kb.StoreLocal(l.acc0, kb.FAdd(kb.LoadLocal(kb.TF32, l.acc0), kb.Select(kb.TF32, isR1, kb.CF0, tSum)))
+		kb.StoreLocal(l.acc1, kb.FAdd(kb.LoadLocal(kb.TF32, l.acc1), kb.Select(kb.TF32, isR1, tSum, kb.CF0)))
+	})
+	kb.If(kb.INe(l.rem, kb.C2), func() {
+		b := kb.IAdd(l.nFull, l.bLane)
+		kb.If(kb.ULt(b, req.nBlocks), func() {
+			p0 := loadQ4KSoARowUnchecked(kb, bufs, req.r0Blk, b, l.lane8, l.g)
+			p1 := loadQ4KSoARowUnchecked(kb, bufs, req.r1Blk, b, l.lane8, l.g)
+			xBase := kb.IAdd(kb.Shl(b, c6), l.xOff)
+			s0 := kb.LoadLocal(kb.TF32, l.acc0)
+			s1 := kb.LoadLocal(kb.TF32, l.acc1)
+			for w := range uint32(4) {
+				cw := kb.M.ConstantU32(kb.TU32, w)
+				xv := [2]uint32{
+					kb.LoadVec4F32(req.xV4, kb.IAdd(xBase, cw)),
+					kb.LoadVec4F32(req.xV4, kb.IAdd(kb.IAdd(xBase, kb.C8), cw)),
+				}
+				s0 = dotQ4KSoAWord(kb, dctx, p0, w, xv, s0)
+				s1 = dotQ4KSoAWord(kb, dctx, p1, w, xv, s1)
+			}
+			kb.StoreLocal(l.acc0, s0)
+			kb.StoreLocal(l.acc1, s1)
+		})
+	})
+}
+
 func emitQ4KSoA2RowDot(kb *KernelBuilder, bufs q4kSoABufs, req q4kSoA2RowReq) (uint32, uint32) {
 	c0F := kb.M.ConstantU32(kb.TU32, 0x0F)
 	c24 := kb.M.ConstantU32(kb.TU32, 24)
+	c6 := kb.M.ConstantU32(kb.TU32, 6)
 	dctx := q4kSoADotCtx{shifts: []uint32{kb.C0, kb.C8, kb.C16, c24}, c0F: c0F}
 
 	bLane := kb.Shr(req.lane, kb.C3)
@@ -109,13 +153,13 @@ func emitQ4KSoA2RowDot(kb *KernelBuilder, bufs q4kSoABufs, req q4kSoA2RowReq) (u
 	kb.StoreLocal(acc0, kb.CF0)
 	kb.StoreLocal(acc1, kb.CF0)
 
-	kb.ForU32DontUnroll(kb.C0, req.nBlocks, kb.C4, func(b0 uint32) {
+	nFull := kb.BitAnd(req.nBlocks, kb.M.ConstantU32(kb.TU32, ^uint32(3)))
+	rem := kb.BitAnd(req.nBlocks, kb.C3)
+	kb.ForU32DontUnroll(kb.C0, nFull, kb.C4, func(b0 uint32) {
 		b := kb.IAdd(b0, bLane)
-		bOk := kb.ULt(b, req.nBlocks)
-		bSafe := kb.Select(kb.TU32, bOk, b, kb.C0)
-		p0 := loadQ4KSoARow(kb, bufs, q4kSoALoadReq{rowBlkBase: req.r0Blk, bSafe: bSafe, lane8: lane8, g: g, bOk: bOk})
-		p1 := loadQ4KSoARow(kb, bufs, q4kSoALoadReq{rowBlkBase: req.r1Blk, bSafe: bSafe, lane8: lane8, g: g, bOk: bOk})
-		xBase := kb.IAdd(kb.Shl(bSafe, kb.M.ConstantU32(kb.TU32, 6)), xOff)
+		p0 := loadQ4KSoARowUnchecked(kb, bufs, req.r0Blk, b, lane8, g)
+		p1 := loadQ4KSoARowUnchecked(kb, bufs, req.r1Blk, b, lane8, g)
+		xBase := kb.IAdd(kb.Shl(b, c6), xOff)
 		s0 := kb.LoadLocal(kb.TF32, acc0)
 		s1 := kb.LoadLocal(kb.TF32, acc1)
 		for w := range uint32(4) {
@@ -129,6 +173,10 @@ func emitQ4KSoA2RowDot(kb *KernelBuilder, bufs q4kSoABufs, req q4kSoA2RowReq) (u
 		}
 		kb.StoreLocal(acc0, s0)
 		kb.StoreLocal(acc1, s1)
+	})
+	kb.If(kb.INe(rem, kb.C0), func() {
+		l := q4kSoA2RowLane{bLane: bLane, lane8: lane8, g: g, xOff: xOff, acc0: acc0, acc1: acc1, nFull: nFull, rem: rem}
+		emitQ4KSoA2RowTail(kb, bufs, dctx, req, l)
 	})
 	return kb.SubgroupFAdd(kb.LoadLocal(kb.TF32, acc0)), kb.SubgroupFAdd(kb.LoadLocal(kb.TF32, acc1))
 }
