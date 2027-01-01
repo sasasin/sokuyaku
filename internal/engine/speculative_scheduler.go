@@ -298,9 +298,7 @@ func (s *SpeculativeBatchScheduler) pruneAndAdmit(active []*specSchedReq) ([]*sp
 			s.finishReq(r, r.ctx.Err())
 			continue
 		}
-		n := len(s.freeSlots)
-		r.slot = s.freeSlots[n-1]
-		s.freeSlots = s.freeSlots[:n-1]
+		r.slot, s.freeSlots = popMinSlot(s.freeSlots)
 		r.tStart = time.Now()
 		admitted = append(admitted, r)
 	}

@@ -306,7 +306,7 @@ func (e *Engine) executeBatchStep(items []BatchItem, wantLogits, needArgmax, all
 	}
 
 	batch := e.fillBatchMeta(items)
-	if e.gpuProf == nil && !wantLogits && needArgmax && len(items) >= 2 {
+	if e.gpuProf == nil && !wantLogits && needArgmax && len(items) >= 1 {
 		cb, err := e.getOrRecordBatchCB(batch, allowCoop)
 		if err != nil {
 			return nil, err
