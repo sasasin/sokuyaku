@@ -412,27 +412,32 @@ func BuildAttentionGQABatch() []uint32 {
 	return kb.EndMain()
 }
 
-// BuildSwiGLUBatch computes out[b, i] = silu(gu[b, i]) * gu[b, i+N].
-// Dispatch: gx = (N+255)/256, gy = Batch, gz = 1, local_size_x = 256.
+// BuildSwiGLUBatch computes out[b, i] = silu(gu[b, i]) * gu[b, i+N] using vec4 loads/stores (N must be a multiple of 4).
+// Dispatch: gx = (N+1023)/1024, gy = Batch, gz = 1, local_size_x = 256.
 func BuildSwiGLUBatch() []uint32 {
 	types := []uint32{PCTypeU64, PCTypeU64, PCTypeU32, PCTypeU32}
 	offsets := []uint32{0, 8, 16, 20}
 	kb := NewKernelBuilder(256, types, offsets, false)
 	kb.BeginMain(256)
 
-	gu := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(0, kb.TU64))
-	out := kb.U64ToBuf(kb.PtrBufF32, kb.LoadPC(1, kb.TU64))
-	n := kb.LoadPC(2, kb.TU32)
+	guV4 := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(0, kb.TU64))
+	outV4 := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(1, kb.TU64))
+	nV4 := kb.Shr(kb.LoadPC(2, kb.TU32), kb.C2)
 	gid := kb.GIdX()
 	bi := kb.WGIdY()
 
-	kb.If(kb.ULt(gid, n), func() {
-		guBase := kb.IMul(bi, kb.Shl(n, kb.C1))
-		outBase := kb.IMul(bi, n)
-		g := kb.LoadF32(gu, kb.IAdd(guBase, gid))
-		u := kb.LoadF32(gu, kb.IAdd(guBase, kb.IAdd(gid, n)))
-		silu := kb.FMul(g, kb.Sigmoid(g))
-		kb.StoreF32(out, kb.IAdd(outBase, gid), kb.FMul(silu, u))
+	kb.If(kb.ULt(gid, nV4), func() {
+		guBase := kb.IMul(bi, kb.Shl(nV4, kb.C1))
+		outBase := kb.IMul(bi, nV4)
+		gv := kb.LoadVec4F32(guV4, kb.IAdd(guBase, gid))
+		uv := kb.LoadVec4F32(guV4, kb.IAdd(guBase, kb.IAdd(gid, nV4)))
+		var res [4]uint32
+		for k := range uint32(4) {
+			g := kb.Extract(kb.TF32, gv, k)
+			u := kb.Extract(kb.TF32, uv, k)
+			res[k] = kb.FMul(kb.FMul(g, kb.Sigmoid(g)), u)
+		}
+		kb.StoreVec4F32(outV4, kb.IAdd(outBase, gid), makeVec4(kb, res[0], res[1], res[2], res[3]))
 	})
 	return kb.EndMain()
 }

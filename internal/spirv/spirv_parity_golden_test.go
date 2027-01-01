@@ -37,5 +37,5 @@ var spirvParityGolden = map[string]string{
 	"rmsnorm":                      "18dc804c37512570e44de8bfe35477b06138f784fa1cf07539924e04678a14e6",
 	"rmsnorm_batch":                "85efa5ffdff766d4747cae7812bbbc3340c6c3a3249e2d8d484f2c46f8e3ce43",
 	"swiglu":                       "b89554217dc004778122672dbd01b48126f9a0c419fd1f9bddbaeebc20569105",
-	"swiglu_batch":                 "4c11360d691f6edfbe5b84eb35495951fc7d7a0b5e41d7f5cc3f78a102014d02",
+	"swiglu_batch":                 "14ef822de33d5625caa2e9cc3f3200c644ffc8d283d12281ae63cb0987a4fa3d",
 }
