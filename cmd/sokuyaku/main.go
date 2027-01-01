@@ -22,6 +22,8 @@ type cliOpts struct {
 	from        string
 	to          string
 	form        string
+	format      string
+	input       string
 	output      string
 	maxTokens   int
 	showProfile bool
@@ -33,10 +35,10 @@ type cliOpts struct {
 }
 
 func printUsage() {
-	fmt.Fprintf(os.Stderr, `使い方: sokuyaku [サブコマンド] [オプション]
+	fmt.Fprintf(os.Stderr, `使い方: sokuyaku [サブコマンド] [オプション] [入力URLまたはファイルパス]
 
 サブコマンド:
-  translate                標準入力のテキストを翻訳して標準出力またはファイルへ出力する（既定動作）
+  translate                入力（stdin / URL / ローカルファイル）を翻訳して標準出力またはファイルへ出力する（既定動作）
   serve                    raw POST /v1/completions 対応の HTTP サーバを常駐起動する（sakutto 互換）
   doctor                   Vulkan デバイス・Compute POST・モデル検出を確認する
 
@@ -48,6 +50,7 @@ func printUsage() {
   --from LANG              翻訳元言語コード（省略時は自動検出）
   --to LANG                翻訳先言語コード（既定: ja）
   --form STYLE             日本語出力の文体: plain | polite
+  --format FMT             出力形式: same（既定、PDF は markdown）| markdown
   -o, --output PATH        翻訳結果の出力先ファイルパス（省略時は標準出力）
   --max-tokens N           最大生成トークン数（既定: 2048）
   --listen ADDR            serve の待受アドレス（既定: 127.0.0.1:8080）
@@ -95,6 +98,8 @@ func applyFlag(opts *cliOpts, name string, getVal func() (string, error)) error 
 		opts.to, err = getVal()
 	case "--form":
 		opts.form, err = getVal()
+	case "--format":
+		opts.format, err = getVal()
 	case "-o", "--output":
 		opts.output, err = getVal()
 	case "--max-tokens":
@@ -125,6 +130,7 @@ func parseArgs(args []string) (cliOpts, error) {
 		listen:    "127.0.0.1:8080",
 		maxCtx:    16384,
 		to:        "ja",
+		format:    "same",
 		maxTokens: 2048,
 	}
 	for i := 0; i < len(args); i++ {
@@ -132,6 +138,10 @@ func parseArgs(args []string) (cliOpts, error) {
 		if !strings.HasPrefix(arg, "-") || arg == "-" {
 			if opts.subcmd == "" && (arg == "doctor" || arg == "serve" || arg == "translate") {
 				opts.subcmd = arg
+				continue
+			}
+			if opts.input == "" && opts.subcmd != "doctor" && opts.subcmd != "serve" {
+				opts.input = arg
 				continue
 			}
 			return opts, fmt.Errorf("不明な引数: %s", arg)
