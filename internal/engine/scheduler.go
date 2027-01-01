@@ -14,19 +14,20 @@ type schedOutcome struct {
 }
 
 type schedReq struct {
-	idx        int
-	ctx        context.Context
-	req        GenerateRequest
-	stops      map[int32]bool
-	slot       int
-	prefillIdx int
-	pos        int
-	nextTok    int32
-	inDecode   bool
-	res        *GenerateResult
-	tStart     time.Time
-	tDecode    time.Time
-	done       chan schedOutcome
+	idx         int
+	ctx         context.Context
+	req         GenerateRequest
+	stops       map[int32]bool
+	slot        int
+	prefillIdx  int
+	pos         int
+	nextTok     int32
+	inDecode    bool
+	prefixSaved bool
+	res         *GenerateResult
+	tStart      time.Time
+	tDecode     time.Time
+	done        chan schedOutcome
 }
 
 // BatchScheduler multiplexes concurrent Generate calls onto a single Engine using
@@ -181,54 +182,20 @@ func (s *BatchScheduler) finishReq(r *schedReq, err error) {
 	r.done <- schedOutcome{idx: r.idx, res: r.res, err: err}
 }
 
-func (s *BatchScheduler) appendRaggedReq(r *schedReq, ragged *[]BatchItem) (int, bool) {
-	if len(r.req.PromptIDs) < 2 {
-		return 0, false
+func (s *BatchScheduler) initAdmitted(r *schedReq) {
+	r.prefillIdx = 0
+	r.pos = 0
+	r.prefixSaved = false
+	if len(r.req.PromptIDs) < 2 || s.eng.prefixCache == nil {
+		return
 	}
-	startPos := 0
-	if s.eng.prefixCache != nil {
-		if idx, matchLen := s.eng.matchPrefix(r.req.PromptIDs); idx >= 0 {
-			if err := s.eng.copyPrefixLayers(idx, matchLen, r.slot, false); err == nil {
-				startPos = min(matchLen, len(r.req.PromptIDs)-1)
-			}
+	if idx, matchLen := s.eng.matchPrefix(r.req.PromptIDs); idx >= 0 {
+		if err := s.eng.copyPrefixLayers(idx, matchLen, r.slot, false); err == nil {
+			r.prefillIdx = min(matchLen, len(r.req.PromptIDs)-1)
+			r.pos = r.prefillIdx
+			r.prefixSaved = true
 		}
 	}
-	prefix := r.req.PromptIDs[startPos : len(r.req.PromptIDs)-1]
-	for j, tok := range prefix {
-		*ragged = append(*ragged, BatchItem{Token: tok, Pos: startPos + j, Slot: r.slot})
-	}
-	r.prefillIdx = len(r.req.PromptIDs) - 1
-	r.pos = r.prefillIdx
-	return startPos, len(prefix) > 0
-}
-
-func (s *BatchScheduler) prefillAdmittedBatch(admitted []*schedReq) []*schedReq {
-	if len(admitted) == 0 || !s.eng.HasCoopMat() {
-		return admitted
-	}
-	var ragged []BatchItem
-	var saveCache []*schedReq
-	for _, r := range admitted {
-		if startPos, hadPrefix := s.appendRaggedReq(r, &ragged); hadPrefix && startPos == 0 {
-			saveCache = append(saveCache, r)
-		}
-	}
-	if len(ragged) == 0 {
-		return admitted
-	}
-	if err := s.eng.ForwardPrefillRagged(ragged); err != nil {
-		for _, r := range admitted {
-			s.freeSlots = append(s.freeSlots, r.slot)
-			s.finishReq(r, err)
-		}
-		return nil
-	}
-	if s.eng.prefixCache != nil {
-		for _, r := range saveCache {
-			s.eng.storePrefix(r.req.PromptIDs[:len(r.req.PromptIDs)-1], r.slot)
-		}
-	}
-	return admitted
 }
 
 func (s *BatchScheduler) pruneAndAdmit(active []*schedReq) ([]*schedReq, bool) {
@@ -274,8 +241,150 @@ func (s *BatchScheduler) pruneAndAdmit(active []*schedReq) ([]*schedReq, bool) {
 		admitted = append(admitted, r)
 	}
 	s.mu.Unlock()
-	active = append(active, s.prefillAdmittedBatch(admitted)...)
-	return active, false
+	for _, r := range admitted {
+		s.initAdmitted(r)
+	}
+	return append(active, admitted...), false
+}
+
+func (s *BatchScheduler) hasPendingPrefix(active []*schedReq) bool {
+	for _, r := range active {
+		if !r.inDecode && r.prefillIdx < len(r.req.PromptIDs)-1 {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *BatchScheduler) failAll(active []*schedReq, err error) []*schedReq {
+	for _, r := range active {
+		s.freeSlots = append(s.freeSlots, r.slot)
+		s.finishReq(r, err)
+	}
+	return active[:0]
+}
+
+func (s *BatchScheduler) maybeSavePrefixes(active []*schedReq) {
+	if s.eng.prefixCache == nil {
+		return
+	}
+	for _, r := range active {
+		if r.prefixSaved || len(r.req.PromptIDs) < prefixCacheMinTok {
+			continue
+		}
+		need := min(len(r.req.PromptIDs)-1, prefixCacheMaxTok)
+		if r.prefillIdx >= need {
+			s.eng.storePrefix(r.req.PromptIDs[:len(r.req.PromptIDs)-1], r.slot)
+			r.prefixSaved = true
+		}
+	}
+}
+
+func (s *BatchScheduler) buildMixedChunk(active []*schedReq) (allItems []BatchItem, outReqs []*schedReq, inOut map[*schedReq]bool) {
+	budget := prefillMaxT
+	outItems := make([]BatchItem, 0, len(active))
+	outReqs = make([]*schedReq, 0, len(active))
+	inOut = make(map[*schedReq]bool, len(active))
+	for _, r := range active {
+		if r.inDecode {
+			outItems = append(outItems, BatchItem{Token: r.nextTok, Pos: r.pos, Slot: r.slot})
+			outReqs = append(outReqs, r)
+			inOut[r] = true
+			budget--
+			continue
+		}
+		if r.prefillIdx == len(r.req.PromptIDs)-1 {
+			outItems = append(outItems, BatchItem{Token: r.req.PromptIDs[r.prefillIdx], Pos: r.pos, Slot: r.slot})
+			outReqs = append(outReqs, r)
+			inOut[r] = true
+			budget--
+		}
+	}
+
+	var prefixItems []BatchItem
+	for _, r := range active {
+		if budget <= 0 || r.inDecode || r.prefillIdx >= len(r.req.PromptIDs)-1 {
+			continue
+		}
+		lastIdx := len(r.req.PromptIDs) - 1
+		remTotal := len(r.req.PromptIDs) - r.prefillIdx
+		if remTotal <= budget {
+			for j := r.prefillIdx; j < lastIdx; j++ {
+				prefixItems = append(prefixItems, BatchItem{Token: r.req.PromptIDs[j], Pos: j, Slot: r.slot})
+			}
+			outItems = append(outItems, BatchItem{Token: r.req.PromptIDs[lastIdx], Pos: lastIdx, Slot: r.slot})
+			outReqs = append(outReqs, r)
+			inOut[r] = true
+			r.prefillIdx = lastIdx
+			r.pos = lastIdx
+			budget -= remTotal
+			continue
+		}
+		take := min(budget, lastIdx-r.prefillIdx)
+		for j := range take {
+			prefixItems = append(prefixItems, BatchItem{Token: r.req.PromptIDs[r.prefillIdx+j], Pos: r.prefillIdx + j, Slot: r.slot})
+		}
+		r.prefillIdx += take
+		r.pos += take
+		budget -= take
+	}
+	return append(outItems, prefixItems...), outReqs, inOut
+}
+
+func (s *BatchScheduler) stepMixedChunk(active []*schedReq) []*schedReq {
+	allItems, outReqs, inOut := s.buildMixedChunk(active)
+	nextToks, err := s.eng.ForwardMixedStep(allItems, len(outReqs))
+	if err != nil {
+		return s.failAll(active, err)
+	}
+	s.maybeSavePrefixes(active)
+
+	kept := active[:0]
+	for _, r := range active {
+		if !inOut[r] {
+			kept = append(kept, r)
+		}
+	}
+	for i, r := range outReqs {
+		if s.advanceReq(r, nextToks[i]) {
+			kept = append(kept, r)
+			continue
+		}
+		s.freeSlots = append(s.freeSlots, r.slot)
+		s.finishReq(r, nil)
+	}
+	return kept
+}
+
+func (s *BatchScheduler) stepBatch(active []*schedReq, items []BatchItem) []*schedReq {
+	items = items[:len(active)]
+	needArgmax := false
+	for i, r := range active {
+		tok := r.nextTok
+		if !r.inDecode {
+			tok = r.req.PromptIDs[r.prefillIdx]
+			if r.prefillIdx+1 == len(r.req.PromptIDs) {
+				needArgmax = true
+			}
+		} else {
+			needArgmax = true
+		}
+		items[i] = BatchItem{Token: tok, Pos: r.pos, Slot: r.slot}
+	}
+	nextToks, err := s.eng.ForwardBatchStepEx(items, false, needArgmax)
+	if err != nil {
+		return s.failAll(active, err)
+	}
+	kept := active[:0]
+	for i, r := range active {
+		if s.advanceReq(r, nextToks[i]) {
+			kept = append(kept, r)
+			continue
+		}
+		s.freeSlots = append(s.freeSlots, r.slot)
+		s.finishReq(r, nil)
+	}
+	return kept
 }
 
 func (s *BatchScheduler) advanceReq(r *schedReq, tok int32) bool {
@@ -320,41 +429,10 @@ func (s *BatchScheduler) loop() {
 		if len(active) == 0 {
 			continue
 		}
-
-		items = items[:len(active)]
-		needArgmax := false
-		for i, r := range active {
-			tok := r.nextTok
-			if !r.inDecode {
-				tok = r.req.PromptIDs[r.prefillIdx]
-				if r.prefillIdx+1 == len(r.req.PromptIDs) {
-					needArgmax = true
-				}
-			} else {
-				needArgmax = true
-			}
-			items[i] = BatchItem{Token: tok, Pos: r.pos, Slot: r.slot}
-		}
-
-		nextToks, err := s.eng.ForwardBatchStepEx(items, false, needArgmax)
-		if err != nil {
-			for _, r := range active {
-				s.freeSlots = append(s.freeSlots, r.slot)
-				s.finishReq(r, err)
-			}
-			active = active[:0]
+		if s.eng.HasCoopMat() && s.hasPendingPrefix(active) {
+			active = s.stepMixedChunk(active)
 			continue
 		}
-
-		kept := active[:0]
-		for i, r := range active {
-			if s.advanceReq(r, nextToks[i]) {
-				kept = append(kept, r)
-				continue
-			}
-			s.freeSlots = append(s.freeSlots, r.slot)
-			s.finishReq(r, nil)
-		}
-		active = kept
+		active = s.stepBatch(active, items)
 	}
 }

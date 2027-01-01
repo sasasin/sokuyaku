@@ -10,6 +10,9 @@ import (
 )
 
 func (e *Engine) recordCoopMatMul(cb *vk.CommandBuffer, w gpuTensor, xBDA, yBDA uint64, batchT uint32) error {
+	if batchT <= 16 && e.pipes.coopMMVQQ4K != nil && e.pipes.coopMMVQQ6K != nil {
+		return e.recordCoopMMVQ(cb, w, xBDA, yBDA, batchT)
+	}
 	gx := (w.rows + 63) / 64
 	pc := spirv.CoopMatMulPC{AddrW: w.bda, AddrX: xBDA, AddrY: yBDA, Rows: w.rows, Cols: w.cols, BatchT: batchT}
 	use128 := batchT >= 128 && e.pipes.coopMatMulQ4K128x128 != nil && e.pipes.coopMatMulQ6K128x128 != nil
@@ -126,28 +129,76 @@ func (e *Engine) recordLayerPrefill(cb *vk.CommandBuffer, lw *gpuLayer, nextNorm
 	return nil
 }
 
+func (e *Engine) recordSingleHead(cb *vk.CommandBuffer, normedAddr uint64, wantLogits bool) error {
+	vocab := uint32(e.Config.VocabSize)
+	if err := e.recordMatVec(cb, e.output, normedAddr, e.scratch.logits); err != nil {
+		return err
+	}
+	e.ctx.CmdBarrierCompute(cb)
+
+	a1PC := spirv.ArgmaxStage1PC{AddrLogits: e.scratch.logits, AddrVals: e.scratch.stage1Val, AddrIdxs: e.scratch.stage1Idx, N: vocab}
+	e.ctx.CmdBindDispatch(cb, e.pipes.argmaxStage1, unsafe.Pointer(&a1PC), uint32(unsafe.Sizeof(a1PC)), [3]uint32{256, 1, 1})
+	e.ctx.CmdBarrierCompute(cb)
+
+	a2PC := spirv.ArgmaxStage2PC{AddrVals: e.scratch.stage1Val, AddrIdxs: e.scratch.stage1Idx, AddrOut: e.scratch.argmaxOut, Count: 256}
+	e.ctx.CmdBindDispatch(cb, e.pipes.argmaxStage2, unsafe.Pointer(&a2PC), uint32(unsafe.Sizeof(a2PC)), [3]uint32{1, 1, 1})
+	e.ctx.CmdBarrierAll(cb)
+
+	outOff := e.scratch.argmaxOut - e.scratch.buf.BDA
+	e.ctx.CmdCopyBuffer(cb, e.scratch.buf, outOff, e.scratch.hostOut, 0, 4)
+	if wantLogits {
+		logOff := e.scratch.logits - e.scratch.buf.BDA
+		e.ctx.CmdCopyBuffer(cb, e.scratch.buf, logOff, e.scratch.hostLogit, 0, uint64(vocab)*4)
+	}
+	return nil
+}
+
+type raggedHeadCfg struct {
+	numOutputs int
+	lastRow    bool
+	wantLogits bool
+}
+
 func (e *Engine) prefillChunk(tokens []int32, startPos, slot int, wantLogits, needArgmax bool) (int32, error) {
 	items := make([]BatchItem, len(tokens))
 	for i, tok := range tokens {
 		items[i] = BatchItem{Token: tok, Pos: startPos + i, Slot: slot}
 	}
-	return e.prefillRaggedChunkMode(items, wantLogits, needArgmax, prefillAttnMode{
+	head := raggedHeadCfg{lastRow: true, wantLogits: wantLogits}
+	if needArgmax || wantLogits {
+		head.numOutputs = 1
+	}
+	out, err := e.runRaggedChunk(items, head, prefillAttnMode{
 		contiguous: true,
 		startPos:   uint32(startPos),
 		slot:       uint32(slot),
 	})
+	if err != nil || len(out) == 0 {
+		return 0, err
+	}
+	return out[0], nil
 }
 
-func (e *Engine) prefillRaggedChunk(items []BatchItem, wantLogits, needArgmax bool) (int32, error) {
-	return e.prefillRaggedChunkMode(items, wantLogits, needArgmax, prefillAttnMode{})
+func (e *Engine) recordRaggedHead(cb *vk.CommandBuffer, batchT, d uint32, head raggedHeadCfg) error {
+	if head.numOutputs <= 0 && !head.wantLogits {
+		return nil
+	}
+	if head.numOutputs == 1 {
+		normedAddr := e.scratch.normed
+		if head.lastRow {
+			normedAddr += uint64(batchT-1) * uint64(d) * 4
+		}
+		return e.recordSingleHead(cb, normedAddr, head.wantLogits)
+	}
+	return e.recordBatchHead(cb, uint32(head.numOutputs), head.wantLogits, true)
 }
 
-func (e *Engine) prefillRaggedChunkMode(items []BatchItem, wantLogits, needArgmax bool, mode prefillAttnMode) (int32, error) {
+func (e *Engine) runRaggedChunk(items []BatchItem, head raggedHeadCfg, mode prefillAttnMode) ([]int32, error) {
 	batchT := e.fillBatchMeta(items)
 
 	cb := e.cb
 	if err := e.ctx.BeginCmd(cb, vk.CmdUsageOneTime); err != nil {
-		return 0, err
+		return nil, err
 	}
 	if e.gpuProf != nil {
 		e.gpuProf.BeginCB(cb, "prefill_chunk")
@@ -159,7 +210,6 @@ func (e *Engine) prefillRaggedChunkMode(items []BatchItem, wantLogits, needArgma
 
 	d := uint32(e.Config.EmbeddingLength)
 	eps := float32(e.Config.RMSNormEps)
-	vocab := uint32(e.Config.VocabSize)
 
 	embPC := spirv.EmbedQ4KBatchPC{AddrW: e.tokEmbd.bda, AddrOut: e.scratch.h, AddrMeta: e.scratch.meta, Cols: d}
 	e.ctx.CmdBindDispatch(cb, e.pipes.embedQ4KBatch, unsafe.Pointer(&embPC), uint32(unsafe.Sizeof(embPC)), [3]uint32{d / 256, batchT, 1})
@@ -175,50 +225,56 @@ func (e *Engine) prefillRaggedChunkMode(items []BatchItem, wantLogits, needArgma
 			nextNorm = e.layers[i+1].attnNorm
 		}
 		if err := e.recordLayerPrefill(cb, &e.layers[i], nextNorm, batchT, mode); err != nil {
-			return 0, err
+			return nil, err
 		}
 	}
+	if err := e.recordRaggedHead(cb, batchT, d, head); err != nil {
+		return nil, err
+	}
+	if err := e.finishBatchCB(cb); err != nil {
+		return nil, err
+	}
+	if head.numOutputs <= 0 && !head.wantLogits {
+		return nil, nil
+	}
+	out := make([]int32, head.numOutputs)
+	for i := range head.numOutputs {
+		out[i] = int32(e.scratch.hostToks[i])
+	}
+	return out, nil
+}
 
-	if needArgmax || wantLogits {
-		lastNormed := e.scratch.normed + uint64(batchT-1)*uint64(d)*4
-		if err := e.recordMatVec(cb, e.output, lastNormed, e.scratch.logits); err != nil {
-			return 0, err
+func (e *Engine) validateRaggedItems(items []BatchItem, label string) error {
+	for i, it := range items {
+		if it.Pos < 0 || it.Pos >= e.MaxCtx {
+			return fmt.Errorf("%s[%d] pos %d out of range [0, %d)", label, i, it.Pos, e.MaxCtx)
 		}
-		e.ctx.CmdBarrierCompute(cb)
-
-		a1PC := spirv.ArgmaxStage1PC{AddrLogits: e.scratch.logits, AddrVals: e.scratch.stage1Val, AddrIdxs: e.scratch.stage1Idx, N: vocab}
-		e.ctx.CmdBindDispatch(cb, e.pipes.argmaxStage1, unsafe.Pointer(&a1PC), uint32(unsafe.Sizeof(a1PC)), [3]uint32{256, 1, 1})
-		e.ctx.CmdBarrierCompute(cb)
-
-		a2PC := spirv.ArgmaxStage2PC{AddrVals: e.scratch.stage1Val, AddrIdxs: e.scratch.stage1Idx, AddrOut: e.scratch.argmaxOut, Count: 256}
-		e.ctx.CmdBindDispatch(cb, e.pipes.argmaxStage2, unsafe.Pointer(&a2PC), uint32(unsafe.Sizeof(a2PC)), [3]uint32{1, 1, 1})
-		e.ctx.CmdBarrierAll(cb)
-
-		outOff := e.scratch.argmaxOut - e.scratch.buf.BDA
-		e.ctx.CmdCopyBuffer(cb, e.scratch.buf, outOff, e.scratch.hostOut, 0, 4)
-		if wantLogits {
-			logOff := e.scratch.logits - e.scratch.buf.BDA
-			e.ctx.CmdCopyBuffer(cb, e.scratch.buf, logOff, e.scratch.hostLogit, 0, uint64(vocab)*4)
+		if it.Token < 0 || int(it.Token) >= e.Config.VocabSize {
+			return fmt.Errorf("%s[%d] token %d out of vocab [0, %d)", label, i, it.Token, e.Config.VocabSize)
 		}
-	}
-	if e.gpuProf != nil {
-		e.gpuProf.EndCB(cb)
-	}
-	if err := e.ctx.EndCmd(cb); err != nil {
-		return 0, err
-	}
-	if err := e.ctx.SubmitAndWait(0, cb); err != nil {
-		return 0, err
-	}
-	if e.gpuProf != nil {
-		if err := e.gpuProf.Flush(); err != nil {
-			return 0, err
+		if it.Slot < 0 || it.Slot >= e.MaxBatch {
+			return fmt.Errorf("%s[%d] slot %d out of range [0, %d)", label, i, it.Slot, e.MaxBatch)
 		}
 	}
-	if !needArgmax && !wantLogits {
-		return 0, nil
+	return nil
+}
+
+// ForwardMixedStep executes a single chunked prefill + decode ragged batch (up to prefillMaxT tokens)
+// and computes lm_head/argmax for the leading numOutputs items.
+func (e *Engine) ForwardMixedStep(items []BatchItem, numOutputs int) ([]int32, error) {
+	if !e.HasCoopMat() {
+		return nil, fmt.Errorf("cooperative matrix prefill unavailable")
 	}
-	return int32(*e.scratch.hostTok), nil
+	if len(items) == 0 || len(items) > prefillMaxT {
+		return nil, fmt.Errorf("mixed step length %d out of range [1, %d]", len(items), prefillMaxT)
+	}
+	if numOutputs < 0 || numOutputs > len(items) || numOutputs > e.MaxBatch {
+		return nil, fmt.Errorf("mixed step numOutputs %d out of range [0, %d]", numOutputs, min(len(items), e.MaxBatch))
+	}
+	if err := e.validateRaggedItems(items, "mixed step"); err != nil {
+		return nil, err
+	}
+	return e.runRaggedChunk(items, raggedHeadCfg{numOutputs: numOutputs}, prefillAttnMode{})
 }
 
 // ForwardPrefillRagged populates KV caches across multiple slots/positions in shared CoopMat chunks of up to prefillMaxT.
@@ -230,20 +286,12 @@ func (e *Engine) ForwardPrefillRagged(items []BatchItem) error {
 	if len(items) == 0 {
 		return nil
 	}
-	for i, it := range items {
-		if it.Pos < 0 || it.Pos >= e.MaxCtx {
-			return fmt.Errorf("ragged prefill[%d] pos %d out of range [0, %d)", i, it.Pos, e.MaxCtx)
-		}
-		if it.Token < 0 || int(it.Token) >= e.Config.VocabSize {
-			return fmt.Errorf("ragged prefill[%d] token %d out of vocab [0, %d)", i, it.Token, e.Config.VocabSize)
-		}
-		if it.Slot < 0 || it.Slot >= e.MaxBatch {
-			return fmt.Errorf("ragged prefill[%d] slot %d out of range [0, %d)", i, it.Slot, e.MaxBatch)
-		}
+	if err := e.validateRaggedItems(items, "ragged prefill"); err != nil {
+		return err
 	}
 	for off := 0; off < len(items); off += prefillMaxT {
 		end := min(off+prefillMaxT, len(items))
-		if _, err := e.prefillRaggedChunk(items[off:end], false, false); err != nil {
+		if _, err := e.ForwardMixedStep(items[off:end], 0); err != nil {
 			return err
 		}
 	}
