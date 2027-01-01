@@ -10,8 +10,8 @@ import (
 )
 
 func (e *Engine) recordCoopMatMul(cb *vk.CommandBuffer, w gpuTensor, xBDA, yBDA uint64, batchT uint32) error {
-	gx := (w.rows + 31) / 32
-	gy := (batchT + 15) / 16
+	gx := (w.rows + 63) / 64
+	gy := (batchT + 63) / 64
 	pc := spirv.CoopMatMulPC{AddrW: w.bda, AddrX: xBDA, AddrY: yBDA, Rows: w.rows, Cols: w.cols, BatchT: batchT}
 	switch w.typ {
 	case gguf.TypeQ4_K:
