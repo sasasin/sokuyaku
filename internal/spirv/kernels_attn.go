@@ -150,23 +150,23 @@ func BuildQKNormRoPEKV() []uint32 {
 }
 
 // BuildAttentionGQA computes single-query GQA online-softmax attention (head_dim=128)
-// reading pos from meta[1] and using 8 Wave32 subgroups (Flash-Decoding) over FP16 KV cache.
-// Dispatch: gx = NHead, gy = 1, gz = 1, local_size_x = 256.
+// reading pos from meta[1] and using 32 Wave32 subgroups (Flash-Decoding) over 64-bit FP16 KV loads.
+// Dispatch: gx = NHead, gy = 1, gz = 1, local_size_x = 1024.
 func BuildAttentionGQA() []uint32 {
 	types := []uint32{
 		PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64, PCTypeU64,
 		PCTypeU32, PCTypeU32, PCTypeU32, PCTypeU32, PCTypeF32, PCTypeU32,
 	}
 	offsets := []uint32{0, 8, 16, 24, 32, 40, 44, 48, 52, 56, 60}
-	kb := NewKernelBuilder(256, types, offsets, true)
-	smM, pM := kb.DeclareWorkgroupF32(8)
-	smL, pL := kb.DeclareWorkgroupF32(8)
-	smO, pO := kb.DeclareWorkgroupF32(8 * 128)
-	kb.BeginMain(256)
+	kb := NewKernelBuilder(1024, types, offsets, true)
+	smM, pM := kb.DeclareWorkgroupF32(32)
+	smL, pL := kb.DeclareWorkgroupF32(32)
+	smO, pO := kb.DeclareWorkgroupF32(32 * 128)
+	kb.BeginMain(1024)
 
 	qkv := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(0, kb.TU64))
-	kCacheU32 := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(1, kb.TU64))
-	vCacheU32 := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(2, kb.TU64))
+	kCacheU64 := kb.U64ToBuf(kb.PtrBufU64, kb.LoadPC(1, kb.TU64))
+	vCacheU64 := kb.U64ToBuf(kb.PtrBufU64, kb.LoadPC(2, kb.TU64))
 	outBuf := kb.U64ToBuf(kb.PtrBufVec4F32, kb.LoadPC(3, kb.TU64))
 	meta := kb.U64ToBuf(kb.PtrBufU32, kb.LoadPC(4, kb.TU64))
 	nHead := kb.LoadPC(5, kb.TU32)
@@ -180,7 +180,7 @@ func BuildAttentionGQA() []uint32 {
 	tStart := kb.Select(kb.TU32, useWin, kb.ISub(tEnd, kvWindow), kb.C0)
 
 	emitAttentionGQAFast(kb, attnSMEM{smM, pM, smL, pL, smO, pO}, attnCtx{
-		qkv: qkv, kCache: kCacheU32, vCache: vCacheU32, outBuf: outBuf,
+		qkv: qkv, kCache: kCacheU64, vCache: vCacheU64, outBuf: outBuf,
 		nHead: nHead, nHeadKV: nHeadKV, pos: pos, kvCap: kvCap,
 		tStart: tStart, attnScale: attnScale,
 	})
@@ -197,7 +197,7 @@ type attnCtx struct {
 	tStart, attnScale           uint32
 }
 
-func emitAttnMergeWaves(kb *KernelBuilder, sm attnSMEM, outBuf, outV4Base, lane uint32) {
+func emitAttnMergeWavesN(kb *KernelBuilder, sm attnSMEM, outBuf, outV4Base, lane uint32, nWaves uint32) {
 	cNegInf := kb.M.ConstantF32(kb.TF32, -3.4028234e+38)
 	c128 := kb.M.ConstantU32(kb.TU32, 128)
 	o0 := kb.DeclareLocal(kb.TF32)
@@ -207,7 +207,7 @@ func emitAttnMergeWaves(kb *KernelBuilder, sm attnSMEM, outBuf, outV4Base, lane 
 	lSum := kb.DeclareLocal(kb.TF32)
 	mMax := kb.DeclareLocal(kb.TF32)
 	kb.StoreLocal(mMax, cNegInf)
-	for w := range uint32(8) {
+	for w := range nWaves {
 		cw := kb.M.ConstantU32(kb.TU32, w)
 		lw := kb.LoadSharedF32(sm.smL, sm.pL, cw)
 		mw := kb.LoadSharedF32(sm.smM, sm.pM, cw)
@@ -221,7 +221,7 @@ func emitAttnMergeWaves(kb *KernelBuilder, sm attnSMEM, outBuf, outV4Base, lane 
 	kb.StoreLocal(o2, kb.CF0)
 	kb.StoreLocal(o3, kb.CF0)
 	lBase := kb.Shl(lane, kb.C2)
-	for w := range uint32(8) {
+	for w := range nWaves {
 		cw := kb.M.ConstantU32(kb.TU32, w)
 		lw := kb.LoadSharedF32(sm.smL, sm.pL, cw)
 		mw := kb.LoadSharedF32(sm.smM, sm.pM, cw)
@@ -249,7 +249,7 @@ type attnLoopRange struct {
 	qV4Base, hkV4Off, kvV4Dim, tEnd uint32
 }
 
-func emitAttnFlashDecodeLoop(kb *KernelBuilder, sm attnSMEM, a attnCtx, r attnLoopRange) {
+func emitAttnFlashDecodeLoopN(kb *KernelBuilder, sm attnSMEM, a attnCtx, r attnLoopRange, nWaves uint32) {
 	c128 := kb.M.ConstantU32(kb.TU32, 128)
 	cNegInf := kb.M.ConstantF32(kb.TF32, -3.4028234e+38)
 	tid := kb.LocalIdx()
@@ -275,13 +275,15 @@ func emitAttnFlashDecodeLoop(kb *KernelBuilder, sm attnSMEM, a attnCtx, r attnLo
 	kb.StoreLocal(o2, kb.CF0)
 	kb.StoreLocal(o3, kb.CF0)
 
+	c32U64 := kb.M.ConstantU64(kb.TU64, 32)
+	cStep := kb.M.ConstantU32(kb.TU32, nWaves)
 	wStart := kb.IAdd(a.tStart, wave)
-	laneU32 := kb.Shl(lane, kb.C1)
-	kb.ForU32DontUnroll(wStart, r.tEnd, kb.C8, func(t uint32) {
+	kb.ForU32DontUnroll(wStart, r.tEnd, cStep, func(t uint32) {
 		slot := kb.UMod(t, a.kvCap)
-		kvIdx := kb.IAdd(kb.IAdd(kb.IMul(slot, r.kvV4Dim), r.hkV4Off), laneU32)
-		k0, k1 := unpackHalf2F32(kb, kb.LoadU32(a.kCache, kvIdx))
-		k2, k3 := unpackHalf2F32(kb, kb.LoadU32(a.kCache, kb.IAdd(kvIdx, kb.C1)))
+		kvIdx := kb.IAdd(kb.IAdd(kb.IMul(slot, r.kvV4Dim), r.hkV4Off), lane)
+		k64 := kb.LoadU64(a.kCache, kvIdx)
+		k0, k1 := unpackHalf2F32(kb, kb.U64ToU32(k64))
+		k2, k3 := unpackHalf2F32(kb, kb.U64ToU32(kb.ShrU64(k64, c32U64)))
 		dot := kb.FMA(q0, k0, kb.FMA(q1, k1, kb.FMA(q2, k2, kb.FMul(q3, k3))))
 		sc := kb.FMul(kb.SubgroupFAdd(dot), a.attnScale)
 
@@ -292,8 +294,9 @@ func emitAttnFlashDecodeLoop(kb *KernelBuilder, sm attnSMEM, a attnCtx, r attnLo
 		kb.StoreLocal(mVar, mNew)
 		kb.StoreLocal(lVar, kb.FMA(kb.LoadLocal(kb.TF32, lVar), corr, p))
 
-		v0, v1 := unpackHalf2F32(kb, kb.LoadU32(a.vCache, kvIdx))
-		v2, v3 := unpackHalf2F32(kb, kb.LoadU32(a.vCache, kb.IAdd(kvIdx, kb.C1)))
+		v64 := kb.LoadU64(a.vCache, kvIdx)
+		v0, v1 := unpackHalf2F32(kb, kb.U64ToU32(v64))
+		v2, v3 := unpackHalf2F32(kb, kb.U64ToU32(kb.ShrU64(v64, c32U64)))
 		kb.StoreLocal(o0, kb.FMA(kb.LoadLocal(kb.TF32, o0), corr, kb.FMul(p, v0)))
 		kb.StoreLocal(o1, kb.FMA(kb.LoadLocal(kb.TF32, o1), corr, kb.FMul(p, v1)))
 		kb.StoreLocal(o2, kb.FMA(kb.LoadLocal(kb.TF32, o2), corr, kb.FMul(p, v2)))
@@ -316,15 +319,14 @@ func emitAttentionGQAFast(kb *KernelBuilder, sm attnSMEM, a attnCtx) {
 	h := kb.WGIdX()
 	lane := kb.SubLane()
 	wave := kb.Shr(kb.LocalIdx(), kb.C5)
-	c64 := kb.M.ConstantU32(kb.TU32, 64)
 	hk := kb.UDiv(h, kb.UDiv(a.nHead, a.nHeadKV))
-	kvU32Dim := kb.IMul(a.nHeadKV, c64)
+	kvU64Dim := kb.IMul(a.nHeadKV, kb.C32)
 	qV4Base := kb.IMul(h, kb.C32)
-	hkU32Off := kb.IMul(hk, c64)
+	hkU64Off := kb.IMul(hk, kb.C32)
 	tEnd := kb.IAdd(a.pos, kb.C1)
 
-	emitAttnFlashDecodeLoop(kb, sm, a, attnLoopRange{qV4Base: qV4Base, hkV4Off: hkU32Off, kvV4Dim: kvU32Dim, tEnd: tEnd})
+	emitAttnFlashDecodeLoopN(kb, sm, a, attnLoopRange{qV4Base: qV4Base, hkV4Off: hkU64Off, kvV4Dim: kvU64Dim, tEnd: tEnd}, 32)
 	kb.If(kb.IEq(wave, kb.C0), func() {
-		emitAttnMergeWaves(kb, sm, a.outBuf, qV4Base, lane)
+		emitAttnMergeWavesN(kb, sm, a.outBuf, qV4Base, lane, 32)
 	})
 }
