@@ -256,7 +256,7 @@ func (s *Server) runStreamCompletion(w http.ResponseWriter, r *http.Request, cal
 			stopHit = true
 		}
 	}
-	if !stopHit && res.FinishReason == "stop" {
+	if !stopHit {
 		if rest := filter.flush(); rest != "" {
 			sseMS += writeSSEChunk(w, flusher, makeCompletionChunk(call.reqID, call.req.Model, call.created, rest, nil))
 		}
