@@ -23,7 +23,7 @@ func attnGroupedGridX(nHead, nHeadKV uint32) uint32 {
 }
 
 func (e *Engine) recordCoopMMVQ(cb *vk.CommandBuffer, w gpuTensor, xBDA, yBDA uint64, batch uint32) error {
-	gx := (w.rows + 63) / 64
+	gx := (w.rows + 15) / 16
 	pc := spirv.CoopMatMulPC{AddrW: w.bda, AddrX: xBDA, AddrY: yBDA, Rows: w.rows, Cols: w.cols, BatchT: batch}
 	switch w.typ {
 	case gguf.TypeQ4_K:
