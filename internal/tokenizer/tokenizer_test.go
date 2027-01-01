@@ -6,8 +6,10 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/sasasin/sokuyaku/internal/benchdata"
 	"github.com/sasasin/sokuyaku/internal/gguf"
@@ -70,6 +72,72 @@ func TestSyntheticPresegAndStreamDecoder(t *testing.T) {
 	// Boundary char U+EE00 splits without emitting.
 	if got := tok.Encode("a\uee00b", false); len(got) != 2 {
 		t.Fatalf("Encode(a\\uee00b) = %v, want len 2", got)
+	}
+}
+
+func TestTokCacheV2RoundTripAndCorrupt(t *testing.T) {
+	if unsafe.Sizeof(suffixSlot{}) != 16 || unsafe.Sizeof(tableRow{}) != 16 {
+		t.Fatalf("unexpected struct sizes: suffixSlot=%d tableRow=%d", unsafe.Sizeof(suffixSlot{}), unsafe.Sizeof(tableRow{}))
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "v2_test.bin")
+	var byteTokens [256]int32
+	byteTokens[0] = 42
+	byteTokens[255] = 297
+	srcMap := map[int64]int32{
+		0:            1,
+		123456789012: 7,
+		-99:          13,
+	}
+	srcSlots, srcMask := buildSuffixHashTable(srcMap)
+	srcTable := []tableRow{
+		{pieceLen: 2, tokenID: 100, score: -5000, pieceID: 1},
+		{pieceLen: 1, tokenID: -1, score: unknownScore, pieceID: 0},
+	}
+	saveTokCache(path, byteTokens, srcSlots, srcTable)
+
+	gotBT, gotSlots, gotMask, gotTable, mm, ok := loadTokCache(path)
+	if !ok {
+		t.Fatal("loadTokCache failed on valid v2 file")
+	}
+	if mm != nil {
+		defer func() { _ = syscall.Munmap(mm) }()
+	}
+	if gotBT != byteTokens || gotMask != srcMask || !slices.Equal(gotSlots, srcSlots) || !slices.Equal(gotTable, srcTable) {
+		t.Fatalf("round-trip mismatch: mask=%d/%d slots=%v/%v table=%v/%v", gotMask, srcMask, gotSlots, srcSlots, gotTable, srcTable)
+	}
+	tok := &Tokenizer{suffixTable: gotSlots, suffixMask: gotMask}
+	for k, want := range srcMap {
+		if got := tok.lookupSuffixID(k); got != want {
+			t.Fatalf("lookupSuffixID(%d) = %d, want %d", k, got, want)
+		}
+	}
+	if got := tok.lookupSuffixID(999999); got != 0 {
+		t.Fatalf("lookupSuffixID(missing) = %d, want 0", got)
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badMagic := append([]byte(nil), raw...)
+	badMagic[7] = '1'
+	badPath := filepath.Join(dir, "bad_magic.bin")
+	_ = os.WriteFile(badPath, badMagic, 0o600)
+	if _, _, _, _, _, ok := loadTokCache(badPath); ok {
+		t.Fatal("expected bad magic to be rejected")
+	}
+	truncPath := filepath.Join(dir, "trunc.bin")
+	_ = os.WriteFile(truncPath, raw[:len(raw)-4], 0o600)
+	if _, _, _, _, _, ok := loadTokCache(truncPath); ok {
+		t.Fatal("expected truncated cache to be rejected")
+	}
+	badPow2 := append([]byte(nil), raw...)
+	badPow2[8+256*4] = 3 // non-power-of-2 nHash
+	pow2Path := filepath.Join(dir, "bad_pow2.bin")
+	_ = os.WriteFile(pow2Path, badPow2, 0o600)
+	if _, _, _, _, _, ok := loadTokCache(pow2Path); ok {
+		t.Fatal("expected non-power-of-2 hash size to be rejected")
 	}
 }
 

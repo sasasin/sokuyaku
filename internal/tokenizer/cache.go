@@ -3,35 +3,54 @@ package tokenizer
 import (
 	"encoding/binary"
 	"fmt"
-	"hash/fnv"
 	"math"
 	"os"
 	"path/filepath"
+	"syscall"
+	"unsafe"
 )
 
-var tokCacheMagic = [8]byte{'S', 'O', 'K', 'U', 'T', 'O', 'K', '1'}
+const (
+	tokCacheHeaderSize = 8 + 256*4 + 4 + 4 + 16
+	fnvOffset64        = uint64(14695981039346656037)
+	fnvPrime64         = uint64(1099511628211)
+)
+
+var tokCacheMagic = [8]byte{'S', 'O', 'K', 'U', 'T', 'O', 'K', '2'}
+
+func fnvMixByte(h uint64, b byte) uint64 {
+	return (h ^ uint64(b)) * fnvPrime64
+}
+
+func fnvMixU32(h uint64, v uint32) uint64 {
+	h = fnvMixByte(h, byte(v))
+	h = fnvMixByte(h, byte(v>>8))
+	h = fnvMixByte(h, byte(v>>16))
+	return fnvMixByte(h, byte(v>>24))
+}
+
+func fnvMixU64(h uint64, v uint64) uint64 {
+	h = fnvMixU32(h, uint32(v))
+	return fnvMixU32(h, uint32(v>>32))
+}
 
 func tokCacheKey(tokens []string, scores []float32, tokenTypes []int32) string {
-	h := fnv.New64a()
-	var buf [8]byte
-	binary.LittleEndian.PutUint64(buf[:], uint64(len(tokens)))
-	_, _ = h.Write(buf[:])
+	h := fnvOffset64
+	h = fnvMixU64(h, uint64(len(tokens)))
 	for _, t := range tokens {
-		binary.LittleEndian.PutUint32(buf[:4], uint32(len(t)))
-		_, _ = h.Write(buf[:4])
-		_, _ = h.Write([]byte(t))
+		h = fnvMixU32(h, uint32(len(t)))
+		for i := range len(t) {
+			h = fnvMixByte(h, t[i])
+		}
 	}
 	for _, s := range scores {
-		binary.LittleEndian.PutUint32(buf[:4], math.Float32bits(s))
-		_, _ = h.Write(buf[:4])
+		h = fnvMixU32(h, math.Float32bits(s))
 	}
-	binary.LittleEndian.PutUint32(buf[:4], uint32(len(tokenTypes)))
-	_, _ = h.Write(buf[:4])
+	h = fnvMixU32(h, uint32(len(tokenTypes)))
 	for _, tt := range tokenTypes {
-		binary.LittleEndian.PutUint32(buf[:4], uint32(tt))
-		_, _ = h.Write(buf[:4])
+		h = fnvMixU32(h, uint32(tt))
 	}
-	return fmt.Sprintf("v1_%016x.bin", h.Sum64())
+	return fmt.Sprintf("v2_%016x.bin", h)
 }
 
 func tokCachePath(key string) (string, bool) {
@@ -42,74 +61,95 @@ func tokCachePath(key string) (string, bool) {
 	return filepath.Join(dir, "sokuyaku", "tokcache", key), true
 }
 
-func loadTokCache(path string) (byteTokens [256]int32, toSuffixID map[int64]int32, table []tableRow, ok bool) {
-	data, err := os.ReadFile(path)
-	if err != nil || len(data) < 8+256*4+8 {
-		return byteTokens, nil, nil, false
+func buildSuffixHashTable(m map[int64]int32) ([]suffixSlot, uint64) {
+	target := max(2, len(m)*2)
+	size := 2
+	for size < target {
+		size <<= 1
+	}
+	mask := uint64(size - 1)
+	slots := make([]suffixSlot, size)
+	for k, v := range m {
+		if v == 0 {
+			continue
+		}
+		idx := hashPieceCode(k) & mask
+		for slots[idx].val != 0 {
+			idx = (idx + 1) & mask
+		}
+		slots[idx] = suffixSlot{key: k, val: v}
+	}
+	return slots, mask
+}
+
+func loadTokCache(path string) (byteTokens [256]int32, suffixTable []suffixSlot, suffixMask uint64, table []tableRow, mmapData []byte, ok bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return byteTokens, nil, 0, nil, nil, false
+	}
+	defer func() { _ = f.Close() }()
+	st, err := f.Stat()
+	if err != nil || st.Size() < tokCacheHeaderSize {
+		return byteTokens, nil, 0, nil, nil, false
+	}
+	data, err := syscall.Mmap(int(f.Fd()), 0, int(st.Size()), syscall.PROT_READ, syscall.MAP_SHARED)
+	if err != nil {
+		return byteTokens, nil, 0, nil, nil, false
+	}
+	fail := func() ([256]int32, []suffixSlot, uint64, []tableRow, []byte, bool) {
+		_ = syscall.Munmap(data)
+		return byteTokens, nil, 0, nil, nil, false
 	}
 	if [8]byte(data[:8]) != tokCacheMagic {
-		return byteTokens, nil, nil, false
+		return fail()
 	}
 	off := 8
 	for i := range 256 {
 		byteTokens[i] = int32(binary.LittleEndian.Uint32(data[off : off+4]))
 		off += 4
 	}
-	nMap := int(binary.LittleEndian.Uint32(data[off : off+4]))
+	nHash := int(binary.LittleEndian.Uint32(data[off : off+4]))
 	off += 4
 	nTable := int(binary.LittleEndian.Uint32(data[off : off+4]))
-	off += 4
-	need := off + nMap*12 + nTable*16
-	if nMap < 0 || nTable < 0 || len(data) != need {
-		return byteTokens, nil, nil, false
+	if nHash < 2 || (nHash&(nHash-1)) != 0 || nTable < 0 {
+		return fail()
 	}
-	toSuffixID = make(map[int64]int32, nMap)
-	for range nMap {
-		k := int64(binary.LittleEndian.Uint64(data[off : off+8]))
-		v := int32(binary.LittleEndian.Uint32(data[off+8 : off+12]))
-		toSuffixID[k] = v
-		off += 12
+	hashBytes := int64(nHash) * 16
+	tableBytes := int64(nTable) * 16
+	if int64(len(data)) != int64(tokCacheHeaderSize)+hashBytes+tableBytes {
+		return fail()
 	}
-	table = make([]tableRow, nTable)
-	for i := range nTable {
-		table[i] = tableRow{
-			pieceLen: int32(binary.LittleEndian.Uint32(data[off : off+4])),
-			tokenID:  int32(binary.LittleEndian.Uint32(data[off+4 : off+8])),
-			score:    int32(binary.LittleEndian.Uint32(data[off+8 : off+12])),
-			pieceID:  int32(binary.LittleEndian.Uint32(data[off+12 : off+16])),
-		}
-		off += 16
+	hashOff := tokCacheHeaderSize
+	tableOff := hashOff + int(hashBytes)
+	suffixTable = unsafe.Slice((*suffixSlot)(unsafe.Pointer(&data[hashOff])), nHash)
+	if nTable > 0 {
+		table = unsafe.Slice((*tableRow)(unsafe.Pointer(&data[tableOff])), nTable)
 	}
-	return byteTokens, toSuffixID, table, true
+	return byteTokens, suffixTable, uint64(nHash - 1), table, data, true
 }
 
-func saveTokCache(path string, byteTokens [256]int32, toSuffixID map[int64]int32, table []tableRow) {
+func saveTokCache(path string, byteTokens [256]int32, suffixTable []suffixSlot, table []tableRow) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return
 	}
-	size := 8 + 256*4 + 8 + len(toSuffixID)*12 + len(table)*16
-	buf := make([]byte, size)
+	hashBytes := len(suffixTable) * 16
+	tableBytes := len(table) * 16
+	buf := make([]byte, tokCacheHeaderSize+hashBytes+tableBytes)
 	copy(buf[:8], tokCacheMagic[:])
 	off := 8
 	for i := range 256 {
 		binary.LittleEndian.PutUint32(buf[off:off+4], uint32(byteTokens[i]))
 		off += 4
 	}
-	binary.LittleEndian.PutUint32(buf[off:off+4], uint32(len(toSuffixID)))
+	binary.LittleEndian.PutUint32(buf[off:off+4], uint32(len(suffixTable)))
 	off += 4
 	binary.LittleEndian.PutUint32(buf[off:off+4], uint32(len(table)))
-	off += 4
-	for k, v := range toSuffixID {
-		binary.LittleEndian.PutUint64(buf[off:off+8], uint64(k))
-		binary.LittleEndian.PutUint32(buf[off+8:off+12], uint32(v))
-		off += 12
+	if hashBytes > 0 {
+		copy(buf[tokCacheHeaderSize:tokCacheHeaderSize+hashBytes], unsafe.Slice((*byte)(unsafe.Pointer(&suffixTable[0])), hashBytes))
 	}
-	for _, row := range table {
-		binary.LittleEndian.PutUint32(buf[off:off+4], uint32(row.pieceLen))
-		binary.LittleEndian.PutUint32(buf[off+4:off+8], uint32(row.tokenID))
-		binary.LittleEndian.PutUint32(buf[off+8:off+12], uint32(row.score))
-		binary.LittleEndian.PutUint32(buf[off+12:off+16], uint32(row.pieceID))
-		off += 16
+	if tableBytes > 0 {
+		tOff := tokCacheHeaderSize + hashBytes
+		copy(buf[tOff:tOff+tableBytes], unsafe.Slice((*byte)(unsafe.Pointer(&table[0])), tableBytes))
 	}
 	tmp := path + fmt.Sprintf(".%d.tmp", os.Getpid())
 	if err := os.WriteFile(tmp, buf, 0o600); err != nil {
